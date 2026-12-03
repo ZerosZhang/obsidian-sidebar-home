@@ -555,7 +555,7 @@ export class SidebarHomeSettingTab extends PluginSettingTab {
 			row.setAttribute('data-index', String(i));
 
 			// 拖拽手柄
-			const dragHandle = row.createSpan({
+			row.createSpan({
 				cls: 'sidebar-home-settings-drag-handle',
 				text: '⋮⋮',
 			});

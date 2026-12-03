@@ -41,15 +41,6 @@ function generateMuid(): string {
 	return crypto.randomBytes(16).toString('hex').toUpperCase();
 }
 
-function buildSsml(text: string, options: EdgeTtsOptions): string {
-	const escaped = text
-		.replace(/&/g, '&amp;')
-		.replace(/</g, '&lt;')
-		.replace(/>/g, '&gt;')
-		.replace(/"/g, '&quot;');
-	return `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><voice name='${options.voice}'><prosody pitch='${options.pitch}' rate='${options.rate}' volume='+0%'>${escaped}</prosody></voice></speak>`;
-}
-
 function encodeWsFrame(payload: string): Buffer {
 	const buf = Buffer.from(payload, 'utf-8');
 	const mask = crypto.randomBytes(4);
@@ -139,7 +130,6 @@ export async function generateEdgeTts(text: string, options: EdgeTtsOptions): Pr
 		let recvBuf = Buffer.alloc(0);
 		let connected = false;
 		let closed = false;
-		let frameCount = 0;
 		let textFrameCount = 0;
 		let binaryFrameCount = 0;
 
@@ -210,7 +200,6 @@ export async function generateEdgeTts(text: string, options: EdgeTtsOptions): Pr
 				if (consumed === pos) break; // 没有完整的帧可解析
 				pos = consumed;
 				for (const frame of frames) {
-					frameCount++;
 					if (frame.type === 'text') {
 						textFrameCount++;
 						const preview = frame.data.slice(0, 300);

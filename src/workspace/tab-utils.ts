@@ -1,8 +1,6 @@
 import { Workspace, WorkspaceLeaf } from 'obsidian';
 import type SidebarHomePlugin from '../main';
 
-const _origOpenLinkText = Workspace.prototype.openLinkText;
-
 /**
  * 重写 WorkspaceLeaf.prototype.detach + 监听 layout-change 以拦截关闭标签页：
  * - Obsidian 默认在关闭活跃标签页后激活后一个（右侧）标签页

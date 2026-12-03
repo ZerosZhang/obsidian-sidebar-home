@@ -1,5 +1,9 @@
 /**
  * TTS 播放器：调度 Edge-TTS 和 Web Speech，管理播放状态，控制编辑器高亮
+ *
+ * 生成策略：滑动窗口预取（当前批 + 后续 LOOKAHEAD 批），不再一次性生成全文。
+ * 播放前用“文本签名”校验当前批内容是否被编辑过，变了就重生成，
+ * 保证朗读内容与高亮文本一致。
  */
 import { App, MarkdownView, Notice } from 'obsidian';
 import { EditorView } from '@codemirror/view';
@@ -7,9 +11,28 @@ import type { SidebarHomeSettings } from '../settings';
 import { cleanMarkdownForTts } from './markdown-cleaner';
 import { splitSentences, findSentenceOffsets } from './sentence-splitter';
 import { generateEdgeTts } from './edge-tts';
-import { highlightRange, clearHighlight as clearCmHighlight } from './tts-highlight';
+import {
+	highlightRange,
+	clearHighlight as clearCmHighlight,
+	setSentenceAnchors,
+	getSentenceAnchors,
+} from './tts-highlight';
 
 export type PlayState = 'idle' | 'generating' | 'playing' | 'paused' | 'stopped';
+
+/** 每批句子数 */
+const BATCH_SIZE = 5;
+/** 额外预取的批数（滑动窗口大小 = 1 + LOOKAHEAD） */
+const LOOKAHEAD = 2;
+
+interface TtsChunk {
+	/** 起始句子全局下标 */
+	start: number;
+	/** 本批原始句子数 */
+	count: number;
+	/** 文本签名（清洗后），用于播放前校验内容是否被编辑 */
+	sig: string;
+}
 
 export class TtsPlayer {
 	private app: App;
@@ -18,11 +41,14 @@ export class TtsPlayer {
 	private state: PlayState = 'idle';
 	private aborted = false; // 中断标志，防止重复播放
 	private sentences: string[] = [];
-	private sentenceOffsets: Array<{ start: number; end: number }> = [];
-	private highlightBaseOffset: number = 0; // playFromSelection 时的原文偏移补偿
+	private sentenceAnchors: Array<{ from: number; to: number }> = [];
 	private currentSentenceIndex: number = -1;
 	private fullText: string = '';
-	private generationAborter: (() => void) | null = null;
+	private activeCm: EditorView | null = null;
+	/** 本次朗读起点在整篇文档中的字符偏移，用于整篇进度百分比 */
+	private startAnchorOffset: number = 0;
+	/** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
+	private pendingResolve: (() => void) | null = null;
 
 	// 回调
 	onStateChange: ((state: PlayState) => void) | null = null;
@@ -31,16 +57,33 @@ export class TtsPlayer {
 	constructor(app: App, settings: SidebarHomeSettings) {
 		this.app = app;
 		this.settings = settings;
-		console.log('[TTS-Player] 初始化, app=', !!app, ' settings=', !!settings);
-		console.log('[TTS-Player] voice=', settings.ttsVoice, ' speed=', settings.ttsSpeed);
 	}
 
 	getState(): PlayState {
 		return this.state;
 	}
 
-	getProgress(): { current: number; total: number } {
-		return { current: this.currentSentenceIndex + 1, total: this.sentences.length };
+	/**
+	 * 整篇文档进度百分比：按当前句子在全文中的字符位置计算，
+	 * 从中间开始朗读时也不会从 0% 起算。
+	 */
+	getProgressPercent(): number {
+		const idx = this.currentSentenceIndex;
+		const cm = this.activeCm;
+		const docLen = cm ? cm.state.doc.length : this.fullText.length;
+		const anchors = cm ? getSentenceAnchors(cm) : this.sentenceAnchors;
+
+		if (anchors.length > 0 && docLen > 0) {
+			const a = idx >= 0 ? anchors[idx] : anchors[0];
+			const pos = a ? a.from : this.startAnchorOffset;
+			return Math.max(0, Math.min(100, (pos / docLen) * 100));
+		}
+
+		// 兜底：没有锚点（如 Web Speech 选中朗读）时按句子比例
+		if (this.sentences.length > 0 && idx >= 0) {
+			return ((idx + 1) / this.sentences.length) * 100;
+		}
+		return 0;
 	}
 
 	private setState(state: PlayState) {
@@ -49,159 +92,110 @@ export class TtsPlayer {
 	}
 
 	async playFullNote(mdText: string, startOffset?: number) {
-		console.log('[TTS-Player] playFullNote 开始, 文本长度=', mdText?.length ?? 0, ' startOffset=', startOffset);
 		this.stop();
 		this.aborted = false;
 
-		const plainText = cleanMarkdownForTts(mdText);
-		console.log('[TTS-Player] 清洗后长度=', plainText.length, ' preview=', plainText.slice(0, 50));
-		if (!plainText) {
-			console.log('[TTS-Player] 清洗后文本为空，退出');
-			return;
-		}
+		const baseOffset = startOffset && startOffset > 0 ? startOffset : 0;
+		const baseMd = baseOffset ? mdText.slice(baseOffset) : mdText;
+		const plain = cleanMarkdownForTts(baseMd);
+		if (!plain) return;
 
-		// 如果指定了起始偏移，从该偏移开始清洗
-		let effectivePlainText = plainText;
-		let effectiveMdText = mdText;
-		let sentenceOffset = 0;
-		if (startOffset !== undefined && startOffset > 0) {
-			const beforeMd = mdText.slice(0, startOffset);
-			const beforePlain = cleanMarkdownForTts(beforeMd);
-			// 定位原文中第 startOffset 个字符对应的清洗后偏移
-			const afterMd = mdText.slice(startOffset);
-			effectivePlainText = cleanMarkdownForTts(afterMd);
-			sentenceOffset = beforePlain.length;
-			// 合并清洗后的完整纯文本用于分句定位
-			// 实际使用时用 effectivePlainText (选中之后的纯文本)
-		}
+		this.sentences = splitSentences(plain);
+		if (this.sentences.length === 0) return;
 
-		this.sentences = splitSentences(effectivePlainText);
-		console.log('[TTS-Player] 分句数量=', this.sentences.length);
-		if (this.sentences.length === 0) {
-			console.log('[TTS-Player] 分句为零，退出');
-			return;
-		}
-
-		// 句子偏移量用 effectiveMdText 与 effectivePlainText 对齐
-		effectiveMdText = startOffset ? mdText.slice(startOffset) : mdText;
-		this.sentenceOffsets = findSentenceOffsets(effectiveMdText, this.sentences);
-		this.highlightBaseOffset = startOffset ?? 0;
-		this.fullText = effectiveMdText;
+		const offsets = findSentenceOffsets(baseMd, this.sentences);
+		this.sentenceAnchors = offsets.map(o => ({ from: o.start + baseOffset, to: o.end + baseOffset }));
+		this.startAnchorOffset = this.sentenceAnchors[0]?.from ?? baseOffset;
 		this.currentSentenceIndex = -1;
+		this.fullText = mdText;
 
-		console.log('[TTS-Player] navigator.onLine=', navigator.onLine);
+		// 捕获当前编辑器，把锚点写入 CM6（之后随编辑自动映射）
+		this.activeCm = this.getCmView();
+		if (this.activeCm) setSentenceAnchors(this.activeCm, this.sentenceAnchors);
 
-		const BATCH_SIZE = 5;
-		const batches: string[][] = [];
+		// 构建批次，并用“原始文档区间清洗”作为签名（与播放前校验口径一致）
+		const chunks: TtsChunk[] = [];
 		for (let i = 0; i < this.sentences.length; i += BATCH_SIZE) {
-			batches.push(this.sentences.slice(i, i + BATCH_SIZE));
+			const count = Math.min(BATCH_SIZE, this.sentences.length - i);
+			const from = this.sentenceAnchors[i].from;
+			const to = this.sentenceAnchors[i + count - 1].to;
+			const raw = mdText.slice(from, to);
+			const sig = cleanMarkdownForTts(raw) || this.sentences.slice(i, i + count).join('。');
+			chunks.push({ start: i, count, sig });
 		}
-		console.log('[TTS-Player] 分为', batches.length, '批');
 
 		this.setState('generating');
 
-		try {
-			// 生成第一批
-			let currentBatch = 0;
-			const firstSsml = this.buildBatchSsml(batches[0]);
-			console.log('[TTS-Player] 生成第 1 批, SSML长度=', firstSsml.length, ' 内容:', firstSsml.slice(0, 300));
-			let readyBuffer = await generateEdgeTts(firstSsml, {
-				voice: 'zh-CN-XiaoxiaoNeural',
+		const generated = new Map<number, ArrayBuffer>();
+		let nextToGen = 0;
+		let prefetchChain: Promise<void> = Promise.resolve();
+
+		const generateChunk = async (k: number): Promise<ArrayBuffer> => {
+			console.log('[TTS-Player] 生成批次', k + 1, '/', chunks.length);
+			return generateEdgeTts(this.buildSsmlFromText(chunks[k].sig), {
+				voice: this.settings.ttsEdgeVoice,
 				rate: String(this.settings.ttsSpeed),
 				pitch: '+0Hz',
 			});
-			currentBatch = 1;
-			console.log('[TTS-Player] 第 1 批就绪, size=', readyBuffer.byteLength);
+		};
 
-			// 后台生成队列
-			const preGenerated: ArrayBuffer[] = [];
-			let preGenDone = false;
-			(async () => {
-				for (let b = 1; b < batches.length; b++) {
-					if (this.aborted) { preGenDone = true; return; }
-					const ssml = this.buildBatchSsml(batches[b]);
-					console.log('[TTS-Player] 后台生成第', b + 1, '批, SSML=', ssml.length);
-					try {
-						const buf = await generateEdgeTts(ssml, {
-							voice: 'zh-CN-XiaoxiaoNeural',
-							rate: String(this.settings.ttsSpeed),
-							pitch: '+0Hz',
-						});
-						preGenerated.push(buf);
-						console.log('[TTS-Player] 第', b + 1, '批就绪, 队列=', preGenerated.length);
-					} catch (e) {
-						console.error('[TTS-Player] 第', b + 1, '批失败:', e);
-					}
-				}
-				preGenDone = true;
-			})();
-
-			// 串联播放：播放当前 → ended → 取下一批 → 播放
-			const playLoop = async () => {
-				while (true) {
-					if (this.aborted) { this.clearHighlight(); return; }
-					const blob = new Blob([readyBuffer], { type: 'audio/mpeg' });
-					const url = URL.createObjectURL(blob);
-
-					this.audioEl = new Audio(url);
-					const batchIdx = currentBatch;
-					this.audioEl.addEventListener('timeupdate', () => {
-						if (!this.audioEl || !this.audioEl.duration) return;
-						const progress = this.audioEl.currentTime / this.audioEl.duration;
-						const batchSents = batches[batchIdx - 1];
-						const totalChars = batchSents.reduce((s: number, t: string) => s + t.length, 0);
-						let charSum = 0;
-						for (let i = 0; i < batchSents.length; i++) {
-							charSum += batchSents[i].length;
-							if (progress <= charSum / totalChars || i === batchSents.length - 1) {
-								const globalIdx = (batchIdx - 1) * BATCH_SIZE + i;
-								if (globalIdx !== this.currentSentenceIndex) {
-									this.currentSentenceIndex = globalIdx;
-									this.highlightSentence(globalIdx);
-									this.onSentenceChange?.(globalIdx, this.sentences.length);
-								}
-								break;
-							}
+		// 单一串行预取链：保证同一时刻只有一个生成任务，且只生成到 target（不含）
+		const prefetchTo = (targetExclusive: number) => {
+			const end = Math.min(targetExclusive, chunks.length);
+			prefetchChain = prefetchChain.then(async () => {
+				while (nextToGen < end) {
+					if (this.aborted) return;
+					const k = nextToGen;
+					if (!generated.has(k)) {
+						try {
+							generated.set(k, await generateChunk(k));
+						} catch (e) {
+							console.error('[TTS-Player] 批次生成失败', k, e);
 						}
-					});
-
-					this.audioEl.addEventListener('error', (e) => {
-						console.error('[TTS-Player] Audio错误:', e);
-						this.cleanupAudio();
-						this.playWithWebSpeech();
-					});
-
-					this.setState('playing');
-
-					await new Promise<void>((resolve) => {
-						this.audioEl!.addEventListener('ended', () => {
-							URL.revokeObjectURL(url);
-							this.audioEl = null;
-							if (this.aborted) { resolve(); return; }
-							resolve();
-						}, { once: true });
-						this.audioEl!.play();
-					});
-
-					if (this.aborted) { this.clearHighlight(); return; }
-
-					// 取下一批
-					while (preGenerated.length === 0 && !preGenDone) {
-						await new Promise(r => setTimeout(r, 200));
 					}
-					if (preGenerated.length > 0) {
-						readyBuffer = preGenerated.shift()!;
-						currentBatch++;
-					} else if (preGenDone) {
-						break;
-					}
+					nextToGen = k + 1;
+				}
+			});
+			return prefetchChain;
+		};
+
+		try {
+			// 首块同步生成，尽快出声
+			generated.set(0, await generateChunk(0));
+			nextToGen = 1;
+			void prefetchTo(1 + LOOKAHEAD);
+
+			for (let k = 0; k < chunks.length; k++) {
+				if (this.aborted) { this.clearHighlight(); return; }
+
+				// 1) 签名校验：本批文本被编辑过就丢弃旧音频，按当前文本重生成
+				const nowSig = this.computeChunkSignature(chunks[k]);
+				if (nowSig !== chunks[k].sig) {
+					chunks[k].sig = nowSig;
+					generated.delete(k);
+					if (k < nextToGen) nextToGen = k; // 让预取链回头重做这一批
 				}
 
-				this.clearHighlight();
-				this.setState('stopped');
-			};
+				// 2) 只预取到「当前批 + LOOKAHEAD」，绝不越界
+				void prefetchTo(k + 1 + LOOKAHEAD);
 
-			await playLoop();
+				// 3) 等待本批就绪
+				while (!generated.has(k)) {
+					if (this.aborted) { this.clearHighlight(); return; }
+					void prefetchTo(k + 1 + LOOKAHEAD);
+					await new Promise(r => setTimeout(r, 100));
+				}
+
+				const buf = generated.get(k)!;
+				generated.delete(k);
+
+				// 4) 播放当前批
+				await this.playChunk(buf, k, chunks);
+				if (this.aborted) { this.clearHighlight(); return; }
+			}
+
+			this.clearHighlight();
+			this.setState('stopped');
 		} catch (e) {
 			console.error('[TTS-Player] Edge-TTS 失败:', e);
 			this.cleanupAudio();
@@ -210,18 +204,87 @@ export class TtsPlayer {
 		}
 	}
 
+	/** 播放单批音频，按字符比例高亮批内句子 */
+	private playChunk(buffer: ArrayBuffer, chunkIndex: number, chunks: TtsChunk[]): Promise<void> {
+		return new Promise<void>((resolve) => {
+			if (this.aborted) { resolve(); return; }
+
+			const blob = new Blob([buffer], { type: 'audio/mpeg' });
+			const url = URL.createObjectURL(blob);
+			const audio = new Audio(url);
+			this.audioEl = audio;
+
+			const finish = () => {
+				URL.revokeObjectURL(url);
+				if (this.audioEl === audio) this.audioEl = null;
+				if (this.pendingResolve === finish) this.pendingResolve = null;
+				resolve();
+			};
+			this.pendingResolve = finish;
+
+			const chunk = chunks[chunkIndex];
+			const chunkSents = this.sentences.slice(chunk.start, chunk.start + chunk.count);
+			const totalChars = chunkSents.reduce((s, t) => s + t.length, 0) || 1;
+
+			audio.addEventListener('timeupdate', () => {
+				if (this.aborted || this.audioEl !== audio || !audio.duration) return;
+				const progress = audio.currentTime / audio.duration;
+				let sum = 0;
+				for (let i = 0; i < chunkSents.length; i++) {
+					sum += chunkSents[i].length;
+					if (progress <= sum / totalChars || i === chunkSents.length - 1) {
+						const globalIdx = chunk.start + i;
+						if (globalIdx !== this.currentSentenceIndex) {
+							this.currentSentenceIndex = globalIdx;
+							this.highlightSentence(globalIdx);
+							this.onSentenceChange?.(globalIdx, this.sentences.length);
+						}
+						break;
+					}
+				}
+			});
+
+			const fail = (msg: string) => {
+				console.error('[TTS-Player] 播放失败:', msg);
+				// 不再继续往后生成，避免音频不可播时瞬间把整篇都请求完
+				this.aborted = true;
+				this.cleanupAudio();
+				this.setState('stopped');
+				new Notice('朗读中断：' + msg);
+				finish();
+			};
+
+			audio.addEventListener('error', () => fail('音频解码或播放出错'), { once: true });
+
+			audio.addEventListener('ended', () => {
+				// 空/无效音频不前进，避免瞬间跳过整篇、把后续批次全部生成
+				if (!audio.duration || audio.duration < 0.05) { fail('音频为空'); return; }
+				finish();
+			}, { once: true });
+
+			this.setState('playing');
+			try {
+				const p = audio.play();
+				if (p && typeof p.catch === 'function') {
+					p.catch(() => fail('无法自动播放'));
+				}
+			} catch (e) {
+				fail('无法自动播放');
+			}
+		});
+	}
+
 	playSelection(text: string) {
-		console.log('[TTS-Player] playSelection 开始, 文本长度=', text?.length ?? 0);
 		this.stop();
 		const plainText = cleanMarkdownForTts(text);
-		console.log('[TTS-Player] 清洗后=', plainText.slice(0, 50));
 		if (!plainText) return;
 
 		this.sentences = splitSentences(plainText);
 		if (this.sentences.length === 0) return;
 
+		this.fullText = plainText;
+		this.startAnchorOffset = 0;
 		this.currentSentenceIndex = 0;
-		console.log('[TTS-Player] 使用 Web Speech 朗读选中文本');
 		this.speakWithWebSpeech(plainText, () => this.setState('stopped'));
 		this.setState('playing');
 	}
@@ -230,26 +293,19 @@ export class TtsPlayer {
 	 * 从选中文本所在的完整句子开始，一直读到文末
 	 */
 	playFromSelection(fullMdText: string, selectedText: string) {
-		console.log('[TTS-Player] playFromSelection, 选中=', selectedText.slice(0, 50));
 		this.stop();
 
-		// 在原文中定位选中文本
 		const selStart = fullMdText.indexOf(selectedText);
 		if (selStart < 0) {
-			console.log('[TTS-Player] 选中文本在原文中未定位到，改为朗读全文');
 			this.playFullNote(fullMdText);
 			return;
 		}
 
-		// 向前找到选中文本所在句子的开头
 		const before = fullMdText.slice(0, selStart);
 		const sentenceStartPattern = /[。！？；!?;…\.\n](?=[^。！？；!?;…\.\n]*$)/;
 		const match = before.match(sentenceStartPattern);
 		const sentenceStart = match ? match.index! + 1 : 0;
 
-		// 从该句子到文末
-		const fromSentence = fullMdText.slice(sentenceStart);
-		console.log('[TTS-Player] 从第', sentenceStart, '字符开始, 剩余长度=', fromSentence.length);
 		this.playFullNote(fullMdText, sentenceStart);
 	}
 
@@ -258,7 +314,6 @@ export class TtsPlayer {
 			this.audioEl.pause();
 			this.setState('paused');
 		} else if (this.state === 'playing') {
-			// Web Speech: pause via synthesis
 			window.speechSynthesis.pause();
 			this.setState('paused');
 		}
@@ -280,13 +335,18 @@ export class TtsPlayer {
 			this.audioEl.pause();
 			this.cleanupAudio();
 		}
+		// 解除正在等待音频结束的 playChunk
+		this.pendingResolve?.();
+		this.pendingResolve = null;
+
 		window.speechSynthesis.cancel();
 		this.clearHighlight();
 		this.setState('stopped');
 		this.sentences = [];
-		this.sentenceOffsets = [];
-		this.highlightBaseOffset = 0;
+		this.sentenceAnchors = [];
+		this.activeCm = null;
 		this.currentSentenceIndex = -1;
+		this.startAnchorOffset = 0;
 	}
 
 	private cleanupAudio() {
@@ -294,49 +354,18 @@ export class TtsPlayer {
 			if (this.audioEl.src.startsWith('blob:')) {
 				URL.revokeObjectURL(this.audioEl.src);
 			}
-			this.audioEl.removeEventListener('timeupdate', () => this.onTimeUpdate());
-			this.audioEl.removeEventListener('ended', () => this.onEnded());
 			this.audioEl = null;
 		}
-	}
-
-	private onTimeUpdate() {
-		if (!this.audioEl || this.sentences.length === 0) return;
-
-		const progress = this.audioEl.currentTime / (this.audioEl.duration || 1);
-
-		const totalChars = this.sentences.reduce((s, t) => s + t.length, 0);
-		let charSum = 0;
-		for (let i = 0; i < this.sentences.length; i++) {
-			charSum += this.sentences[i].length;
-			const ratio = charSum / totalChars;
-			if (progress <= ratio || i === this.sentences.length - 1) {
-				if (i !== this.currentSentenceIndex) {
-					this.currentSentenceIndex = i;
-					this.highlightSentence(i);
-					this.onSentenceChange?.(i, this.sentences.length);
-				}
-				break;
-			}
-		}
-	}
-
-	private onEnded() {
-		this.clearHighlight();
-		this.cleanupAudio();
-		this.setState('stopped');
 	}
 
 	// ========== Web Speech 降级 ==========
 
 	private async playWithWebSpeech() {
-		console.log('[TTS-Player] playWithWebSpeech 开始, 句子数=', this.sentences.length);
-		const fullText = this.sentences.join(' ');
+		if (this.sentences.length === 0) return;
 		return new Promise<void>((resolve) => {
 			let idx = 0;
 			const speakNext = () => {
-				if (idx >= this.sentences.length || this.state === 'stopped') {
-					console.log('[TTS-Player] Web Speech 播放完毕, idx=', idx, ' state=', this.state);
+				if (this.aborted || idx >= this.sentences.length || this.state === 'stopped') {
 					this.setState('stopped');
 					this.clearHighlight();
 					resolve();
@@ -345,7 +374,6 @@ export class TtsPlayer {
 				this.currentSentenceIndex = idx;
 				this.highlightSentence(idx);
 				this.onSentenceChange?.(idx, this.sentences.length);
-				console.log('[TTS-Player] Web Speech 播放句子 ', idx + 1, '/', this.sentences.length, ': ', this.sentences[idx].slice(0, 30));
 				this.speakWithWebSpeech(this.sentences[idx], () => {
 					idx++;
 					speakNext();
@@ -361,7 +389,6 @@ export class TtsPlayer {
 		utterance.lang = 'zh-CN';
 		utterance.rate = this.settings.ttsSpeed;
 
-		// 应用用户选择的音色
 		if (this.settings.ttsVoice) {
 			const voices = window.speechSynthesis.getVoices();
 			const match = voices.find(v => v.voiceURI === this.settings.ttsVoice);
@@ -370,25 +397,21 @@ export class TtsPlayer {
 			}
 		}
 
-		utterance.onend = () => {
-			console.log('[TTS-Player] Web Speech utterance ended');
-			onEnd();
-		};
+		utterance.onend = () => onEnd();
 		utterance.onerror = (e) => {
 			console.error('[TTS-Player] Web Speech 播放失败:', e);
 			onEnd();
-		};
-		utterance.onstart = () => {
-			console.log('[TTS-Player] Web Speech utterance started');
 		};
 		window.speechSynthesis.speak(utterance);
 	}
 
 	// ========== SSML 构建 ==========
 
-	private buildBatchSsml(sentences: string[]): string {
-		const safe = sentences.map(s => this.sanitizeText(s));
-		const escaped = safe.map(s => this.escapeXml(s)).join('。');
+	/** 由纯文本构建完整 SSML（会自行分句并用句号连接） */
+	private buildSsmlFromText(text: string): string {
+		let parts = splitSentences(text);
+		if (parts.length === 0) parts = [text];
+		const escaped = parts.map(s => this.escapeXml(this.sanitizeText(s))).join('。');
 		return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN"><voice name="${this.settings.ttsEdgeVoice}"><prosody rate="${this.settings.ttsSpeed}" pitch="+0Hz">${escaped}</prosody></voice></speak>`;
 	}
 
@@ -415,34 +438,61 @@ export class TtsPlayer {
 	private getCmView(): EditorView | null {
 		const activeLeaf = this.app.workspace.activeLeaf;
 		if (activeLeaf && activeLeaf.view instanceof MarkdownView) {
-			return (activeLeaf.view.editor as unknown as { cm: EditorView }).cm ?? null;
+			const cm = (activeLeaf.view.editor as unknown as { cm: EditorView }).cm;
+			if (cm) return cm;
 		}
-		// fallback: 查找任意 markdown leaf
 		const leaves = this.app.workspace.getLeavesOfType('markdown');
+		// 优先可见的 markdown leaf
 		for (const leaf of leaves) {
 			const v = leaf.view;
 			if (v instanceof MarkdownView) {
-				return (v.editor as unknown as { cm: EditorView }).cm ?? null;
+				const containerEl = (leaf as any).containerEl as HTMLElement | undefined;
+				if (containerEl && containerEl.isConnected && containerEl.offsetParent !== null) {
+					return (v.editor as unknown as { cm: EditorView }).cm ?? null;
+				}
+			}
+		}
+		for (const leaf of leaves) {
+			if (leaf.view instanceof MarkdownView) {
+				return (leaf.view.editor as unknown as { cm: EditorView }).cm ?? null;
 			}
 		}
 		return null;
 	}
 
+	/** 读取当前（可能已被编辑）的一批文本签名 */
+	private computeChunkSignature(chunk: TtsChunk): string {
+		const cm = this.activeCm;
+		if (!cm) return chunk.sig;
+		const anchors = getSentenceAnchors(cm);
+		const start = chunk.start;
+		const end = Math.min(start + chunk.count, anchors.length);
+		if (anchors.length === 0 || !anchors[start] || !anchors[end - 1]) return chunk.sig;
+		const docLen = cm.state.doc.length;
+		const from = Math.max(0, Math.min(anchors[start].from, docLen));
+		const to = Math.max(from, Math.min(anchors[end - 1].to, docLen));
+		const raw = cm.state.doc.sliceString(from, to);
+		const sig = cleanMarkdownForTts(raw);
+		return sig || chunk.sig;
+	}
+
 	private highlightSentence(index: number) {
-		if (index < 0 || index >= this.sentenceOffsets.length) return;
-		const cm = this.getCmView();
+		if (index < 0) return;
+		const cm = this.activeCm ?? this.getCmView();
 		if (!cm) return;
 
-		const { start, end } = this.sentenceOffsets[index];
-		const actualStart = start + this.highlightBaseOffset;
-		const actualEnd = end + this.highlightBaseOffset;
-		if (actualStart >= 0 && actualEnd > actualStart) {
-			highlightRange(cm, actualStart, actualEnd);
-		}
+		const anchors = getSentenceAnchors(cm);
+		const a = anchors[index] ?? this.sentenceAnchors[index];
+		if (!a) return;
+
+		const docLen = cm.state.doc.length;
+		const from = Math.max(0, Math.min(a.from, docLen));
+		const to = Math.max(from, Math.min(a.to, docLen));
+		if (to > from) highlightRange(cm, from, to);
 	}
 
 	private clearHighlight() {
-		const cm = this.getCmView();
+		const cm = this.activeCm ?? this.getCmView();
 		if (cm) clearCmHighlight(cm);
 	}
 

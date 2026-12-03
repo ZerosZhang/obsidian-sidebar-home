@@ -47,27 +47,6 @@ const TAG_CLASS_MAP: Record<string, string> = {
 const OPEN_TAG_DECO = Decoration.mark({ class: 'sh-html-tag-hidden', markerType: 'open' });
 const CLOSE_TAG_DECO = Decoration.mark({ class: 'sh-html-tag-hidden', markerType: 'close' });
 
-/** 从 hideHtmlTags 字段解析标签名列表，构建正则（缓存） */
-let htmlTagRegex: RegExp | null = null;
-let cachedHtmlTagsStr = '';
-
-function getHtmlTagRegex(): RegExp {
-	const tagsStr = formattingConfig.hideHtmlTags;
-	if (tagsStr !== cachedHtmlTagsStr) {
-		cachedHtmlTagsStr = tagsStr;
-		const tags = tagsStr
-			.split(',')
-			.map(t => t.trim().toLowerCase())
-			.filter(t => t.length > 0);
-		if (tags.length > 0) {
-			htmlTagRegex = new RegExp(`^<\\/?(${tags.join('|')})\\b`, 'i');
-		} else {
-			htmlTagRegex = null;
-		}
-	}
-	return htmlTagRegex!;
-}
-
 function buildDecorations(view: EditorView): DecorationSet {
 	// 仅实时预览模式生效
 	const cmContainer = view.dom.closest('.markdown-source-view');

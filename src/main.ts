@@ -5,7 +5,6 @@ import {
 	Notice,
 	Plugin,
 	TFile,
-	WorkspaceLeaf,
 } from 'obsidian';
 import { EditorView } from '@codemirror/view';
 import type { MenuAreaKey } from './settings';
@@ -210,7 +209,7 @@ export default class SidebarHomePlugin extends Plugin {
 		});
 
 		// 注册右键菜单拦截
-		this.registerEvent(this.app.workspace.on('file-menu', (menu, file, source) => {
+		this.registerEvent(this.app.workspace.on('file-menu', (menu, _file, source) => {
 			if (source === 'file-explorer') {
 				this.filterMenuItems(menu, 'file-explorer');
 			} else if (source === 'tab-header') {
@@ -311,7 +310,7 @@ export default class SidebarHomePlugin extends Plugin {
 		}
 	}
 
-	filterMenuItems(menu: Menu, area: MenuAreaKey) {
+	filterMenuItems(_menu: Menu, area: MenuAreaKey) {
 		const config = this.settings.menuSettings[area];
 		if (!config.enabled) return;
 

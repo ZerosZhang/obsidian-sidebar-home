@@ -14830,7 +14830,31 @@ var highlightField = import_state.StateField.define({
       if (e.is(setHighlightEffect))
         return e.value;
     }
-    return value;
+    if (!value || !tr.docChanged)
+      return value;
+    const from = tr.changes.mapPos(value.from, -1);
+    const to = tr.changes.mapPos(value.to, 1);
+    if (to <= from)
+      return null;
+    return { from, to };
+  }
+});
+var setAnchorsEffect = import_state.StateEffect.define();
+var anchorsField = import_state.StateField.define({
+  create: () => [],
+  update(value, tr) {
+    var _a;
+    for (const e of tr.effects) {
+      if (e.is(setAnchorsEffect))
+        return (_a = e.value) != null ? _a : [];
+    }
+    if (!tr.docChanged || value.length === 0)
+      return value;
+    return value.map((a) => {
+      const from = tr.changes.mapPos(a.from, -1);
+      const to = tr.changes.mapPos(a.to, 1);
+      return { from, to: to > from ? to : from };
+    });
   }
 });
 function buildDecorations(view) {
@@ -14876,8 +14900,21 @@ function clearHighlight(view) {
     effects: setHighlightEffect.of(null)
   });
 }
+function setSentenceAnchors(view, anchors) {
+  if (!view)
+    return;
+  view.dispatch({
+    effects: setAnchorsEffect.of(anchors)
+  });
+}
+function getSentenceAnchors(view) {
+  var _a;
+  if (!view)
+    return [];
+  return (_a = view.state.field(anchorsField, false)) != null ? _a : [];
+}
 function createTtsHighlightExtension() {
-  return [highlightField, ttsHighlightPlugin];
+  return [highlightField, anchorsField, ttsHighlightPlugin];
 }
 
 // src/tts/edge-tts.ts
@@ -15307,7 +15344,6 @@ async function generateEdgeTts(text, options) {
     let recvBuf = Buffer.alloc(0);
     let connected = false;
     let closed = false;
-    let frameCount = 0;
     let textFrameCount = 0;
     let binaryFrameCount = 0;
     const path = `/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}&ConnectionId=${connectionId}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
@@ -15391,7 +15427,6 @@ ${text}`;
           break;
         pos = consumed;
         for (const frame of frames) {
-          frameCount++;
           if (frame.type === "text") {
             textFrameCount++;
             const preview = frame.data.slice(0, 300);
@@ -17016,7 +17051,7 @@ var SidebarHomeSettingTab = class extends import_obsidian5.PluginSettingTab {
       const row = container.createDiv({ cls: "sidebar-home-settings-link-row" });
       row.setAttribute("draggable", "true");
       row.setAttribute("data-index", String(i));
-      const dragHandle = row.createSpan({
+      row.createSpan({
         cls: "sidebar-home-settings-drag-handle",
         text: "\u22EE\u22EE"
       });
@@ -17480,8 +17515,6 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
     section.createDiv({ cls: "sidebar-home-section-title", text: "\u5F85\u5904\u7406" });
     const grid = section.createDiv({ cls: "sidebar-home-status-grid" });
     const { todoPage, unfinishPage, clipPage, cacheFolder } = this.plugin.settings;
-    const todoName = this.extractPageName(todoPage);
-    const unfinishName = this.extractPageName(unfinishPage);
     this.createStatusCard(grid, "\u5F85\u529E", "\u{1F4CB}", "sidebar-home-status--todo", async () => {
       return this.countBacklinks(todoPage);
     }, todoPage);
@@ -17499,24 +17532,21 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
   // ========== 模块四：语音播放控制 ==========
   renderAudioControls(container) {
     const section = container.createDiv({ cls: "sidebar-home-section tts-audio-section" });
-    section.createDiv({ cls: "sidebar-home-section-title", text: "\u{1F50A} \u8BED\u97F3\u6717\u8BFB" });
-    const panel = section.createDiv({ cls: "tts-audio-panel" });
-    const progressLabel = panel.createDiv({ cls: "tts-progress-label", text: "\u5C31\u7EEA" });
-    const progressBar = panel.createDiv({ cls: "tts-progress-bar" });
+    const card = section.createDiv({ cls: "tts-audio-card" });
+    card.createDiv({ cls: "sidebar-home-section-title tts-card-title", text: "\u{1F50A} \u8BED\u97F3\u6717\u8BFB" });
+    const panel = card.createDiv({ cls: "tts-audio-panel" });
+    const progressRow = panel.createDiv({ cls: "tts-progress-row" });
+    const progressBar = progressRow.createDiv({ cls: "tts-progress-bar" });
     const progressFill = progressBar.createDiv({ cls: "tts-progress-fill" });
+    const progressPct = progressRow.createSpan({ cls: "tts-progress-pct", text: "0%" });
     const btnRow = panel.createDiv({ cls: "tts-btn-row" });
     const readBtn = btnRow.createEl("button", {
       cls: "tts-btn tts-btn--start",
       text: "\u25B6 \u6717\u8BFB"
     });
-    const sep = btnRow.createDiv({ cls: "tts-btn-sep" });
-    const pauseBtn = btnRow.createEl("button", {
-      cls: "tts-btn tts-btn--ctrl",
+    const toggleBtn = btnRow.createEl("button", {
+      cls: "tts-btn tts-btn--toggle",
       text: "\u23F8 \u6682\u505C"
-    });
-    const stopBtn = btnRow.createEl("button", {
-      cls: "tts-btn tts-btn--ctrl",
-      text: "\u23F9 \u505C\u6B62"
     });
     const player = this.plugin.ttsPlayer;
     console.log("[TTS-View] player=", player ? "OK" : "NULL");
@@ -17542,35 +17572,40 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
       if (view && typeof ((_a = view.editor) == null ? void 0 : _a.getValue) === "function") {
         return {
           getValue: () => view.editor.getValue(),
-          getSelection: () => view.editor.getSelection()
+          getSelection: () => view.editor.getSelection(),
+          getCursorOffset: () => {
+            const ed = view.editor;
+            try {
+              return ed.posToOffset(ed.getCursor());
+            } catch (e) {
+              return 0;
+            }
+          }
         };
       }
       return null;
     };
     const updateUI = () => {
       const state = player.getState();
-      const { current, total } = player.getProgress();
-      if (state === "idle" || state === "stopped") {
-        progressLabel.setText("\u5C31\u7EEA");
-        progressFill.style.width = "0%";
-        pauseBtn.setText("\u23F8 \u6682\u505C");
-      } else if (state === "generating") {
-        progressLabel.setText("\u751F\u6210\u4E2D\u2026");
-        progressFill.style.width = "0%";
-        pauseBtn.setText("\u23F8 \u6682\u505C");
-      } else if (state === "playing") {
-        progressLabel.setText(`\u53E5\u5B50 ${current}/${total}`);
-        progressFill.style.width = total > 0 ? `${current / total * 100}%` : "0%";
-        pauseBtn.setText("\u23F8 \u6682\u505C");
+      const pct = Math.round(player.getProgressPercent());
+      progressFill.style.width = `${pct}%`;
+      progressPct.setText(`${pct}%`);
+      progressBar.classList.toggle("is-generating", state === "generating");
+      progressBar.classList.toggle("is-paused", state === "paused");
+      if (state === "playing") {
+        toggleBtn.setText("\u23F8 \u6682\u505C");
+        toggleBtn.disabled = false;
       } else if (state === "paused") {
-        progressLabel.setText(`\u5DF2\u6682\u505C ${current}/${total}`);
-        pauseBtn.setText("\u25B6 \u7EE7\u7EED");
+        toggleBtn.setText("\u25B6 \u7EE7\u7EED");
+        toggleBtn.disabled = false;
+      } else {
+        toggleBtn.setText("\u23F8 \u6682\u505C");
+        toggleBtn.disabled = true;
       }
     };
     player.onStateChange = (_state) => updateUI();
     player.onSentenceChange = (_index, _total) => updateUI();
     readBtn.addEventListener("click", async () => {
-      console.log("[TTS-View] \u25B6 \u6717\u8BFB \u6309\u94AE\u70B9\u51FB");
       const mdView = getMarkdownView();
       if (!mdView) {
         new import_obsidian6.Notice("\u8BF7\u5148\u6253\u5F00\u4E00\u4E2A\u7B14\u8BB0\u6587\u4EF6");
@@ -17579,31 +17614,24 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
       const sel = mdView.getSelection();
       const fullText = mdView.getValue();
       if (sel) {
-        console.log("[TTS-View] \u6709\u9009\u4E2D\u6587\u672C, \u957F\u5EA6=", sel.length);
         await player.playFromSelection(fullText, sel);
       } else {
-        console.log("[TTS-View] \u65E0\u9009\u4E2D, \u6717\u8BFB\u5168\u6587, \u957F\u5EA6=", fullText.length);
-        await player.playFullNote(fullText);
+        await player.playFullNote(fullText, mdView.getCursorOffset());
       }
     });
-    pauseBtn.addEventListener("click", () => {
-      console.log("[TTS-View] \u23F8 \u6682\u505C\u6309\u94AE\u70B9\u51FB, state=", player.getState());
+    toggleBtn.addEventListener("click", () => {
       const state = player.getState();
       if (state === "playing")
         player.pause();
       else if (state === "paused")
         player.resume();
     });
-    stopBtn.addEventListener("click", () => {
-      console.log("[TTS-View] \u23F9 \u505C\u6B62\u6309\u94AE\u70B9\u51FB");
-      player.stop();
-    });
     updateUI();
   }
   createStatusCard(container, name, emoji, colorClass, countFn, targetPath) {
     const card = container.createDiv({ cls: `sidebar-home-card sidebar-home-status-card ${colorClass}` });
     card.createSpan({ cls: "sidebar-home-status-emoji", text: emoji });
-    const nameEl = card.createSpan({ cls: "sidebar-home-status-name", text: name });
+    card.createSpan({ cls: "sidebar-home-status-name", text: name });
     const countEl = card.createSpan({ cls: "sidebar-home-status-count", text: "..." });
     const cached = this.countCache.get(name);
     if (cached !== void 0) {
@@ -18075,6 +18103,8 @@ function findInRawSkippingHtml(raw, pattern, from) {
 }
 
 // src/tts/tts-player.ts
+var BATCH_SIZE = 5;
+var LOOKAHEAD = 2;
 var TtsPlayer = class {
   constructor(app, settings) {
     this.audioEl = null;
@@ -18082,25 +18112,41 @@ var TtsPlayer = class {
     this.aborted = false;
     // 中断标志，防止重复播放
     this.sentences = [];
-    this.sentenceOffsets = [];
-    this.highlightBaseOffset = 0;
-    // playFromSelection 时的原文偏移补偿
+    this.sentenceAnchors = [];
     this.currentSentenceIndex = -1;
     this.fullText = "";
-    this.generationAborter = null;
+    this.activeCm = null;
+    /** 本次朗读起点在整篇文档中的字符偏移，用于整篇进度百分比 */
+    this.startAnchorOffset = 0;
+    /** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
+    this.pendingResolve = null;
     // 回调
     this.onStateChange = null;
     this.onSentenceChange = null;
     this.app = app;
     this.settings = settings;
-    console.log("[TTS-Player] \u521D\u59CB\u5316, app=", !!app, " settings=", !!settings);
-    console.log("[TTS-Player] voice=", settings.ttsVoice, " speed=", settings.ttsSpeed);
   }
   getState() {
     return this.state;
   }
-  getProgress() {
-    return { current: this.currentSentenceIndex + 1, total: this.sentences.length };
+  /**
+   * 整篇文档进度百分比：按当前句子在全文中的字符位置计算，
+   * 从中间开始朗读时也不会从 0% 起算。
+   */
+  getProgressPercent() {
+    const idx = this.currentSentenceIndex;
+    const cm = this.activeCm;
+    const docLen = cm ? cm.state.doc.length : this.fullText.length;
+    const anchors = cm ? getSentenceAnchors(cm) : this.sentenceAnchors;
+    if (anchors.length > 0 && docLen > 0) {
+      const a = idx >= 0 ? anchors[idx] : anchors[0];
+      const pos = a ? a.from : this.startAnchorOffset;
+      return Math.max(0, Math.min(100, pos / docLen * 100));
+    }
+    if (this.sentences.length > 0 && idx >= 0) {
+      return (idx + 1) / this.sentences.length * 100;
+    }
+    return 0;
   }
   setState(state) {
     var _a;
@@ -18108,147 +18154,100 @@ var TtsPlayer = class {
     (_a = this.onStateChange) == null ? void 0 : _a.call(this, state);
   }
   async playFullNote(mdText, startOffset) {
-    var _a;
-    console.log("[TTS-Player] playFullNote \u5F00\u59CB, \u6587\u672C\u957F\u5EA6=", (_a = mdText == null ? void 0 : mdText.length) != null ? _a : 0, " startOffset=", startOffset);
+    var _a, _b;
     this.stop();
     this.aborted = false;
-    const plainText = cleanMarkdownForTts(mdText);
-    console.log("[TTS-Player] \u6E05\u6D17\u540E\u957F\u5EA6=", plainText.length, " preview=", plainText.slice(0, 50));
-    if (!plainText) {
-      console.log("[TTS-Player] \u6E05\u6D17\u540E\u6587\u672C\u4E3A\u7A7A\uFF0C\u9000\u51FA");
+    const baseOffset = startOffset && startOffset > 0 ? startOffset : 0;
+    const baseMd = baseOffset ? mdText.slice(baseOffset) : mdText;
+    const plain = cleanMarkdownForTts(baseMd);
+    if (!plain)
       return;
-    }
-    let effectivePlainText = plainText;
-    let effectiveMdText = mdText;
-    let sentenceOffset = 0;
-    if (startOffset !== void 0 && startOffset > 0) {
-      const beforeMd = mdText.slice(0, startOffset);
-      const beforePlain = cleanMarkdownForTts(beforeMd);
-      const afterMd = mdText.slice(startOffset);
-      effectivePlainText = cleanMarkdownForTts(afterMd);
-      sentenceOffset = beforePlain.length;
-    }
-    this.sentences = splitSentences(effectivePlainText);
-    console.log("[TTS-Player] \u5206\u53E5\u6570\u91CF=", this.sentences.length);
-    if (this.sentences.length === 0) {
-      console.log("[TTS-Player] \u5206\u53E5\u4E3A\u96F6\uFF0C\u9000\u51FA");
+    this.sentences = splitSentences(plain);
+    if (this.sentences.length === 0)
       return;
-    }
-    effectiveMdText = startOffset ? mdText.slice(startOffset) : mdText;
-    this.sentenceOffsets = findSentenceOffsets(effectiveMdText, this.sentences);
-    this.highlightBaseOffset = startOffset != null ? startOffset : 0;
-    this.fullText = effectiveMdText;
+    const offsets = findSentenceOffsets(baseMd, this.sentences);
+    this.sentenceAnchors = offsets.map((o) => ({ from: o.start + baseOffset, to: o.end + baseOffset }));
+    this.startAnchorOffset = (_b = (_a = this.sentenceAnchors[0]) == null ? void 0 : _a.from) != null ? _b : baseOffset;
     this.currentSentenceIndex = -1;
-    console.log("[TTS-Player] navigator.onLine=", navigator.onLine);
-    const BATCH_SIZE = 5;
-    const batches = [];
+    this.fullText = mdText;
+    this.activeCm = this.getCmView();
+    if (this.activeCm)
+      setSentenceAnchors(this.activeCm, this.sentenceAnchors);
+    const chunks = [];
     for (let i = 0; i < this.sentences.length; i += BATCH_SIZE) {
-      batches.push(this.sentences.slice(i, i + BATCH_SIZE));
+      const count = Math.min(BATCH_SIZE, this.sentences.length - i);
+      const from = this.sentenceAnchors[i].from;
+      const to = this.sentenceAnchors[i + count - 1].to;
+      const raw = mdText.slice(from, to);
+      const sig = cleanMarkdownForTts(raw) || this.sentences.slice(i, i + count).join("\u3002");
+      chunks.push({ start: i, count, sig });
     }
-    console.log("[TTS-Player] \u5206\u4E3A", batches.length, "\u6279");
     this.setState("generating");
-    try {
-      let currentBatch = 0;
-      const firstSsml = this.buildBatchSsml(batches[0]);
-      console.log("[TTS-Player] \u751F\u6210\u7B2C 1 \u6279, SSML\u957F\u5EA6=", firstSsml.length, " \u5185\u5BB9:", firstSsml.slice(0, 300));
-      let readyBuffer = await generateEdgeTts(firstSsml, {
-        voice: "zh-CN-XiaoxiaoNeural",
+    const generated = /* @__PURE__ */ new Map();
+    let nextToGen = 0;
+    let prefetchChain = Promise.resolve();
+    const generateChunk = async (k) => {
+      console.log("[TTS-Player] \u751F\u6210\u6279\u6B21", k + 1, "/", chunks.length);
+      return generateEdgeTts(this.buildSsmlFromText(chunks[k].sig), {
+        voice: this.settings.ttsEdgeVoice,
         rate: String(this.settings.ttsSpeed),
         pitch: "+0Hz"
       });
-      currentBatch = 1;
-      console.log("[TTS-Player] \u7B2C 1 \u6279\u5C31\u7EEA, size=", readyBuffer.byteLength);
-      const preGenerated = [];
-      let preGenDone = false;
-      (async () => {
-        for (let b = 1; b < batches.length; b++) {
-          if (this.aborted) {
-            preGenDone = true;
+    };
+    const prefetchTo = (targetExclusive) => {
+      const end = Math.min(targetExclusive, chunks.length);
+      prefetchChain = prefetchChain.then(async () => {
+        while (nextToGen < end) {
+          if (this.aborted)
             return;
-          }
-          const ssml = this.buildBatchSsml(batches[b]);
-          console.log("[TTS-Player] \u540E\u53F0\u751F\u6210\u7B2C", b + 1, "\u6279, SSML=", ssml.length);
-          try {
-            const buf = await generateEdgeTts(ssml, {
-              voice: "zh-CN-XiaoxiaoNeural",
-              rate: String(this.settings.ttsSpeed),
-              pitch: "+0Hz"
-            });
-            preGenerated.push(buf);
-            console.log("[TTS-Player] \u7B2C", b + 1, "\u6279\u5C31\u7EEA, \u961F\u5217=", preGenerated.length);
-          } catch (e) {
-            console.error("[TTS-Player] \u7B2C", b + 1, "\u6279\u5931\u8D25:", e);
-          }
-        }
-        preGenDone = true;
-      })();
-      const playLoop = async () => {
-        while (true) {
-          if (this.aborted) {
-            this.clearHighlight();
-            return;
-          }
-          const blob = new Blob([readyBuffer], { type: "audio/mpeg" });
-          const url = URL.createObjectURL(blob);
-          this.audioEl = new Audio(url);
-          const batchIdx = currentBatch;
-          this.audioEl.addEventListener("timeupdate", () => {
-            var _a2;
-            if (!this.audioEl || !this.audioEl.duration)
-              return;
-            const progress = this.audioEl.currentTime / this.audioEl.duration;
-            const batchSents = batches[batchIdx - 1];
-            const totalChars = batchSents.reduce((s, t) => s + t.length, 0);
-            let charSum = 0;
-            for (let i = 0; i < batchSents.length; i++) {
-              charSum += batchSents[i].length;
-              if (progress <= charSum / totalChars || i === batchSents.length - 1) {
-                const globalIdx = (batchIdx - 1) * BATCH_SIZE + i;
-                if (globalIdx !== this.currentSentenceIndex) {
-                  this.currentSentenceIndex = globalIdx;
-                  this.highlightSentence(globalIdx);
-                  (_a2 = this.onSentenceChange) == null ? void 0 : _a2.call(this, globalIdx, this.sentences.length);
-                }
-                break;
-              }
+          const k = nextToGen;
+          if (!generated.has(k)) {
+            try {
+              generated.set(k, await generateChunk(k));
+            } catch (e) {
+              console.error("[TTS-Player] \u6279\u6B21\u751F\u6210\u5931\u8D25", k, e);
             }
-          });
-          this.audioEl.addEventListener("error", (e) => {
-            console.error("[TTS-Player] Audio\u9519\u8BEF:", e);
-            this.cleanupAudio();
-            this.playWithWebSpeech();
-          });
-          this.setState("playing");
-          await new Promise((resolve) => {
-            this.audioEl.addEventListener("ended", () => {
-              URL.revokeObjectURL(url);
-              this.audioEl = null;
-              if (this.aborted) {
-                resolve();
-                return;
-              }
-              resolve();
-            }, { once: true });
-            this.audioEl.play();
-          });
+          }
+          nextToGen = k + 1;
+        }
+      });
+      return prefetchChain;
+    };
+    try {
+      generated.set(0, await generateChunk(0));
+      nextToGen = 1;
+      void prefetchTo(1 + LOOKAHEAD);
+      for (let k = 0; k < chunks.length; k++) {
+        if (this.aborted) {
+          this.clearHighlight();
+          return;
+        }
+        const nowSig = this.computeChunkSignature(chunks[k]);
+        if (nowSig !== chunks[k].sig) {
+          chunks[k].sig = nowSig;
+          generated.delete(k);
+          if (k < nextToGen)
+            nextToGen = k;
+        }
+        void prefetchTo(k + 1 + LOOKAHEAD);
+        while (!generated.has(k)) {
           if (this.aborted) {
             this.clearHighlight();
             return;
           }
-          while (preGenerated.length === 0 && !preGenDone) {
-            await new Promise((r) => setTimeout(r, 200));
-          }
-          if (preGenerated.length > 0) {
-            readyBuffer = preGenerated.shift();
-            currentBatch++;
-          } else if (preGenDone) {
-            break;
-          }
+          void prefetchTo(k + 1 + LOOKAHEAD);
+          await new Promise((r) => setTimeout(r, 100));
         }
-        this.clearHighlight();
-        this.setState("stopped");
-      };
-      await playLoop();
+        const buf = generated.get(k);
+        generated.delete(k);
+        await this.playChunk(buf, k, chunks);
+        if (this.aborted) {
+          this.clearHighlight();
+          return;
+        }
+      }
+      this.clearHighlight();
+      this.setState("stopped");
     } catch (e) {
       console.error("[TTS-Player] Edge-TTS \u5931\u8D25:", e);
       this.cleanupAudio();
@@ -18256,19 +18255,86 @@ var TtsPlayer = class {
       await this.playWithWebSpeech();
     }
   }
+  /** 播放单批音频，按字符比例高亮批内句子 */
+  playChunk(buffer, chunkIndex, chunks) {
+    return new Promise((resolve) => {
+      if (this.aborted) {
+        resolve();
+        return;
+      }
+      const blob = new Blob([buffer], { type: "audio/mpeg" });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      this.audioEl = audio;
+      const finish = () => {
+        URL.revokeObjectURL(url);
+        if (this.audioEl === audio)
+          this.audioEl = null;
+        if (this.pendingResolve === finish)
+          this.pendingResolve = null;
+        resolve();
+      };
+      this.pendingResolve = finish;
+      const chunk = chunks[chunkIndex];
+      const chunkSents = this.sentences.slice(chunk.start, chunk.start + chunk.count);
+      const totalChars = chunkSents.reduce((s, t) => s + t.length, 0) || 1;
+      audio.addEventListener("timeupdate", () => {
+        var _a;
+        if (this.aborted || this.audioEl !== audio || !audio.duration)
+          return;
+        const progress = audio.currentTime / audio.duration;
+        let sum = 0;
+        for (let i = 0; i < chunkSents.length; i++) {
+          sum += chunkSents[i].length;
+          if (progress <= sum / totalChars || i === chunkSents.length - 1) {
+            const globalIdx = chunk.start + i;
+            if (globalIdx !== this.currentSentenceIndex) {
+              this.currentSentenceIndex = globalIdx;
+              this.highlightSentence(globalIdx);
+              (_a = this.onSentenceChange) == null ? void 0 : _a.call(this, globalIdx, this.sentences.length);
+            }
+            break;
+          }
+        }
+      });
+      const fail = (msg) => {
+        console.error("[TTS-Player] \u64AD\u653E\u5931\u8D25:", msg);
+        this.aborted = true;
+        this.cleanupAudio();
+        this.setState("stopped");
+        new import_obsidian7.Notice("\u6717\u8BFB\u4E2D\u65AD\uFF1A" + msg);
+        finish();
+      };
+      audio.addEventListener("error", () => fail("\u97F3\u9891\u89E3\u7801\u6216\u64AD\u653E\u51FA\u9519"), { once: true });
+      audio.addEventListener("ended", () => {
+        if (!audio.duration || audio.duration < 0.05) {
+          fail("\u97F3\u9891\u4E3A\u7A7A");
+          return;
+        }
+        finish();
+      }, { once: true });
+      this.setState("playing");
+      try {
+        const p = audio.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => fail("\u65E0\u6CD5\u81EA\u52A8\u64AD\u653E"));
+        }
+      } catch (e) {
+        fail("\u65E0\u6CD5\u81EA\u52A8\u64AD\u653E");
+      }
+    });
+  }
   playSelection(text) {
-    var _a;
-    console.log("[TTS-Player] playSelection \u5F00\u59CB, \u6587\u672C\u957F\u5EA6=", (_a = text == null ? void 0 : text.length) != null ? _a : 0);
     this.stop();
     const plainText = cleanMarkdownForTts(text);
-    console.log("[TTS-Player] \u6E05\u6D17\u540E=", plainText.slice(0, 50));
     if (!plainText)
       return;
     this.sentences = splitSentences(plainText);
     if (this.sentences.length === 0)
       return;
+    this.fullText = plainText;
+    this.startAnchorOffset = 0;
     this.currentSentenceIndex = 0;
-    console.log("[TTS-Player] \u4F7F\u7528 Web Speech \u6717\u8BFB\u9009\u4E2D\u6587\u672C");
     this.speakWithWebSpeech(plainText, () => this.setState("stopped"));
     this.setState("playing");
   }
@@ -18276,11 +18342,9 @@ var TtsPlayer = class {
    * 从选中文本所在的完整句子开始，一直读到文末
    */
   playFromSelection(fullMdText, selectedText) {
-    console.log("[TTS-Player] playFromSelection, \u9009\u4E2D=", selectedText.slice(0, 50));
     this.stop();
     const selStart = fullMdText.indexOf(selectedText);
     if (selStart < 0) {
-      console.log("[TTS-Player] \u9009\u4E2D\u6587\u672C\u5728\u539F\u6587\u4E2D\u672A\u5B9A\u4F4D\u5230\uFF0C\u6539\u4E3A\u6717\u8BFB\u5168\u6587");
       this.playFullNote(fullMdText);
       return;
     }
@@ -18288,8 +18352,6 @@ var TtsPlayer = class {
     const sentenceStartPattern = /[。！？；!?;…\.\n](?=[^。！？；!?;…\.\n]*$)/;
     const match = before.match(sentenceStartPattern);
     const sentenceStart = match ? match.index + 1 : 0;
-    const fromSentence = fullMdText.slice(sentenceStart);
-    console.log("[TTS-Player] \u4ECE\u7B2C", sentenceStart, "\u5B57\u7B26\u5F00\u59CB, \u5269\u4F59\u957F\u5EA6=", fromSentence.length);
     this.playFullNote(fullMdText, sentenceStart);
   }
   pause() {
@@ -18311,64 +18373,40 @@ var TtsPlayer = class {
     }
   }
   stop() {
+    var _a;
     this.aborted = true;
     if (this.audioEl) {
       this.audioEl.pause();
       this.cleanupAudio();
     }
+    (_a = this.pendingResolve) == null ? void 0 : _a.call(this);
+    this.pendingResolve = null;
     window.speechSynthesis.cancel();
     this.clearHighlight();
     this.setState("stopped");
     this.sentences = [];
-    this.sentenceOffsets = [];
-    this.highlightBaseOffset = 0;
+    this.sentenceAnchors = [];
+    this.activeCm = null;
     this.currentSentenceIndex = -1;
+    this.startAnchorOffset = 0;
   }
   cleanupAudio() {
     if (this.audioEl) {
       if (this.audioEl.src.startsWith("blob:")) {
         URL.revokeObjectURL(this.audioEl.src);
       }
-      this.audioEl.removeEventListener("timeupdate", () => this.onTimeUpdate());
-      this.audioEl.removeEventListener("ended", () => this.onEnded());
       this.audioEl = null;
     }
   }
-  onTimeUpdate() {
-    var _a;
-    if (!this.audioEl || this.sentences.length === 0)
-      return;
-    const progress = this.audioEl.currentTime / (this.audioEl.duration || 1);
-    const totalChars = this.sentences.reduce((s, t) => s + t.length, 0);
-    let charSum = 0;
-    for (let i = 0; i < this.sentences.length; i++) {
-      charSum += this.sentences[i].length;
-      const ratio = charSum / totalChars;
-      if (progress <= ratio || i === this.sentences.length - 1) {
-        if (i !== this.currentSentenceIndex) {
-          this.currentSentenceIndex = i;
-          this.highlightSentence(i);
-          (_a = this.onSentenceChange) == null ? void 0 : _a.call(this, i, this.sentences.length);
-        }
-        break;
-      }
-    }
-  }
-  onEnded() {
-    this.clearHighlight();
-    this.cleanupAudio();
-    this.setState("stopped");
-  }
   // ========== Web Speech 降级 ==========
   async playWithWebSpeech() {
-    console.log("[TTS-Player] playWithWebSpeech \u5F00\u59CB, \u53E5\u5B50\u6570=", this.sentences.length);
-    const fullText = this.sentences.join(" ");
+    if (this.sentences.length === 0)
+      return;
     return new Promise((resolve) => {
       let idx = 0;
       const speakNext = () => {
         var _a;
-        if (idx >= this.sentences.length || this.state === "stopped") {
-          console.log("[TTS-Player] Web Speech \u64AD\u653E\u5B8C\u6BD5, idx=", idx, " state=", this.state);
+        if (this.aborted || idx >= this.sentences.length || this.state === "stopped") {
           this.setState("stopped");
           this.clearHighlight();
           resolve();
@@ -18377,7 +18415,6 @@ var TtsPlayer = class {
         this.currentSentenceIndex = idx;
         this.highlightSentence(idx);
         (_a = this.onSentenceChange) == null ? void 0 : _a.call(this, idx, this.sentences.length);
-        console.log("[TTS-Player] Web Speech \u64AD\u653E\u53E5\u5B50 ", idx + 1, "/", this.sentences.length, ": ", this.sentences[idx].slice(0, 30));
         this.speakWithWebSpeech(this.sentences[idx], () => {
           idx++;
           speakNext();
@@ -18398,23 +18435,20 @@ var TtsPlayer = class {
         utterance.voice = match;
       }
     }
-    utterance.onend = () => {
-      console.log("[TTS-Player] Web Speech utterance ended");
-      onEnd();
-    };
+    utterance.onend = () => onEnd();
     utterance.onerror = (e) => {
       console.error("[TTS-Player] Web Speech \u64AD\u653E\u5931\u8D25:", e);
       onEnd();
     };
-    utterance.onstart = () => {
-      console.log("[TTS-Player] Web Speech utterance started");
-    };
     window.speechSynthesis.speak(utterance);
   }
   // ========== SSML 构建 ==========
-  buildBatchSsml(sentences) {
-    const safe = sentences.map((s) => this.sanitizeText(s));
-    const escaped = safe.map((s) => this.escapeXml(s)).join("\u3002");
+  /** 由纯文本构建完整 SSML（会自行分句并用句号连接） */
+  buildSsmlFromText(text) {
+    let parts = splitSentences(text);
+    if (parts.length === 0)
+      parts = [text];
+    const escaped = parts.map((s) => this.escapeXml(this.sanitizeText(s))).join("\u3002");
     return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="zh-CN"><voice name="${this.settings.ttsEdgeVoice}"><prosody rate="${this.settings.ttsSpeed}" pitch="+0Hz">${escaped}</prosody></voice></speak>`;
   }
   /** 移除 XML 不兼容字符（对齐 Python edge-tts 的 remove_incompatible_characters） */
@@ -18438,32 +18472,64 @@ var TtsPlayer = class {
     var _a, _b;
     const activeLeaf = this.app.workspace.activeLeaf;
     if (activeLeaf && activeLeaf.view instanceof import_obsidian7.MarkdownView) {
-      return (_a = activeLeaf.view.editor.cm) != null ? _a : null;
+      const cm = activeLeaf.view.editor.cm;
+      if (cm)
+        return cm;
     }
     const leaves = this.app.workspace.getLeavesOfType("markdown");
     for (const leaf of leaves) {
       const v = leaf.view;
       if (v instanceof import_obsidian7.MarkdownView) {
-        return (_b = v.editor.cm) != null ? _b : null;
+        const containerEl = leaf.containerEl;
+        if (containerEl && containerEl.isConnected && containerEl.offsetParent !== null) {
+          return (_a = v.editor.cm) != null ? _a : null;
+        }
+      }
+    }
+    for (const leaf of leaves) {
+      if (leaf.view instanceof import_obsidian7.MarkdownView) {
+        return (_b = leaf.view.editor.cm) != null ? _b : null;
       }
     }
     return null;
   }
+  /** 读取当前（可能已被编辑）的一批文本签名 */
+  computeChunkSignature(chunk) {
+    const cm = this.activeCm;
+    if (!cm)
+      return chunk.sig;
+    const anchors = getSentenceAnchors(cm);
+    const start = chunk.start;
+    const end = Math.min(start + chunk.count, anchors.length);
+    if (anchors.length === 0 || !anchors[start] || !anchors[end - 1])
+      return chunk.sig;
+    const docLen = cm.state.doc.length;
+    const from = Math.max(0, Math.min(anchors[start].from, docLen));
+    const to = Math.max(from, Math.min(anchors[end - 1].to, docLen));
+    const raw = cm.state.doc.sliceString(from, to);
+    const sig = cleanMarkdownForTts(raw);
+    return sig || chunk.sig;
+  }
   highlightSentence(index) {
-    if (index < 0 || index >= this.sentenceOffsets.length)
+    var _a, _b;
+    if (index < 0)
       return;
-    const cm = this.getCmView();
+    const cm = (_a = this.activeCm) != null ? _a : this.getCmView();
     if (!cm)
       return;
-    const { start, end } = this.sentenceOffsets[index];
-    const actualStart = start + this.highlightBaseOffset;
-    const actualEnd = end + this.highlightBaseOffset;
-    if (actualStart >= 0 && actualEnd > actualStart) {
-      highlightRange(cm, actualStart, actualEnd);
-    }
+    const anchors = getSentenceAnchors(cm);
+    const a = (_b = anchors[index]) != null ? _b : this.sentenceAnchors[index];
+    if (!a)
+      return;
+    const docLen = cm.state.doc.length;
+    const from = Math.max(0, Math.min(a.from, docLen));
+    const to = Math.max(from, Math.min(a.to, docLen));
+    if (to > from)
+      highlightRange(cm, from, to);
   }
   clearHighlight() {
-    const cm = this.getCmView();
+    var _a;
+    const cm = (_a = this.activeCm) != null ? _a : this.getCmView();
     if (cm)
       clearHighlight(cm);
   }
@@ -19142,7 +19208,6 @@ function diffText(oldText, newText) {
 
 // src/workspace/tab-utils.ts
 var import_obsidian9 = require("obsidian");
-var _origOpenLinkText = import_obsidian9.Workspace.prototype.openLinkText;
 function patchCloseTabGoToPrev(plugin) {
   const workspace = plugin.app.workspace;
   const original = import_obsidian9.WorkspaceLeaf.prototype.detach;
@@ -19468,7 +19533,7 @@ var SidebarHomePlugin = class extends import_obsidian11.Plugin {
         }
       });
     });
-    this.registerEvent(this.app.workspace.on("file-menu", (menu, file, source) => {
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, _file, source) => {
       if (source === "file-explorer") {
         this.filterMenuItems(menu, "file-explorer");
       } else if (source === "tab-header") {
@@ -19547,7 +19612,7 @@ var SidebarHomePlugin = class extends import_obsidian11.Plugin {
       }
     }
   }
-  filterMenuItems(menu, area) {
+  filterMenuItems(_menu, area) {
     const config = this.settings.menuSettings[area];
     if (!config.enabled)
       return;

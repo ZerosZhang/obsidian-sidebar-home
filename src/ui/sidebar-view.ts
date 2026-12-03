@@ -8,7 +8,6 @@ import {
 	WorkspaceLeaf,
 } from 'obsidian';
 import type SidebarHomePlugin from '../main';
-import { type PlayState } from '../tts/tts-player';
 
 export const VIEW_TYPE_SIDEBAR_HOME = 'sidebar-home';
 
@@ -175,8 +174,6 @@ export class SidebarHomeView extends ItemView {
 		const grid = section.createDiv({ cls: 'sidebar-home-status-grid' });
 
 		const { todoPage, unfinishPage, clipPage, cacheFolder } = this.plugin.settings;
-		const todoName = this.extractPageName(todoPage);
-		const unfinishName = this.extractPageName(unfinishPage);
 
 		// 待办
 		this.createStatusCard(grid, '待办', '📋', 'sidebar-home-status--todo', async () => {
@@ -203,18 +200,18 @@ export class SidebarHomeView extends ItemView {
 	// ========== 模块四：语音播放控制 ==========
 	renderAudioControls(container: HTMLElement) {
 		const section = container.createDiv({ cls: 'sidebar-home-section tts-audio-section' });
-		section.createDiv({ cls: 'sidebar-home-section-title', text: '🔊 语音朗读' });
+		const card = section.createDiv({ cls: 'tts-audio-card' });
+		card.createDiv({ cls: 'sidebar-home-section-title tts-card-title', text: '🔊 语音朗读' });
 
-		const panel = section.createDiv({ cls: 'tts-audio-panel' });
+		const panel = card.createDiv({ cls: 'tts-audio-panel' });
 
-		// 进度文本
-		const progressLabel = panel.createDiv({ cls: 'tts-progress-label', text: '就绪' });
-
-		// 进度条
-		const progressBar = panel.createDiv({ cls: 'tts-progress-bar' });
+		// 进度条 + 右侧百分比
+		const progressRow = panel.createDiv({ cls: 'tts-progress-row' });
+		const progressBar = progressRow.createDiv({ cls: 'tts-progress-bar' });
 		const progressFill = progressBar.createDiv({ cls: 'tts-progress-fill' });
+		const progressPct = progressRow.createSpan({ cls: 'tts-progress-pct', text: '0%' });
 
-		// 控制按钮行
+		// 控制按钮行：朗读（始终从头/选区/光标开始）+ 暂停/继续
 		const btnRow = panel.createDiv({ cls: 'tts-btn-row' });
 
 		const readBtn = btnRow.createEl('button', {
@@ -222,17 +219,9 @@ export class SidebarHomeView extends ItemView {
 			text: '▶ 朗读',
 		});
 
-		// 分隔线
-		const sep = btnRow.createDiv({ cls: 'tts-btn-sep' });
-
-		const pauseBtn = btnRow.createEl('button', {
-			cls: 'tts-btn tts-btn--ctrl',
+		const toggleBtn = btnRow.createEl('button', {
+			cls: 'tts-btn tts-btn--toggle',
 			text: '⏸ 暂停',
-		});
-
-		const stopBtn = btnRow.createEl('button', {
-			cls: 'tts-btn tts-btn--ctrl',
-			text: '⏹ 停止',
 		});
 
 		const player = this.plugin.ttsPlayer;
@@ -240,7 +229,7 @@ export class SidebarHomeView extends ItemView {
 		console.log('[TTS-View] player.state=', player?.getState());
 
 		// 查找 Markdown 视图（避免 getActiveViewOfType 的类引用匹配问题）
-		const getMarkdownView = (): { getValue: () => string; getSelection: () => string } | null => {
+		const getMarkdownView = (): { getValue: () => string; getSelection: () => string; getCursorOffset: () => number } | null => {
 			// 先试 getActiveViewOfType
 			let view = this.app.workspace.getActiveViewOfType(MarkdownView);
 			console.log('[TTS-View] getActiveViewOfType(MarkdownView)=', view ? 'OK' : 'NULL');
@@ -266,6 +255,14 @@ export class SidebarHomeView extends ItemView {
 				return {
 					getValue: () => view!.editor.getValue(),
 					getSelection: () => view!.editor.getSelection(),
+					getCursorOffset: () => {
+						const ed = view!.editor;
+						try {
+							return ed.posToOffset(ed.getCursor());
+						} catch {
+							return 0;
+						}
+					},
 				};
 			}
 			return null;
@@ -273,23 +270,22 @@ export class SidebarHomeView extends ItemView {
 
 		const updateUI = () => {
 			const state = player.getState();
-			const { current, total } = player.getProgress();
+			const pct = Math.round(player.getProgressPercent());
 
-			if (state === 'idle' || state === 'stopped') {
-				progressLabel.setText('就绪');
-				progressFill.style.width = '0%';
-				pauseBtn.setText('⏸ 暂停');
-			} else if (state === 'generating') {
-				progressLabel.setText('生成中…');
-				progressFill.style.width = '0%';
-				pauseBtn.setText('⏸ 暂停');
-			} else if (state === 'playing') {
-				progressLabel.setText(`句子 ${current}/${total}`);
-				progressFill.style.width = total > 0 ? `${(current / total) * 100}%` : '0%';
-				pauseBtn.setText('⏸ 暂停');
+			progressFill.style.width = `${pct}%`;
+			progressPct.setText(`${pct}%`);
+			progressBar.classList.toggle('is-generating', state === 'generating');
+			progressBar.classList.toggle('is-paused', state === 'paused');
+
+			if (state === 'playing') {
+				toggleBtn.setText('⏸ 暂停');
+				toggleBtn.disabled = false;
 			} else if (state === 'paused') {
-				progressLabel.setText(`已暂停 ${current}/${total}`);
-				pauseBtn.setText('▶ 继续');
+				toggleBtn.setText('▶ 继续');
+				toggleBtn.disabled = false;
+			} else {
+				toggleBtn.setText('⏸ 暂停');
+				toggleBtn.disabled = true;
 			}
 		};
 
@@ -297,7 +293,6 @@ export class SidebarHomeView extends ItemView {
 		player.onSentenceChange = (_index, _total) => updateUI();
 
 		readBtn.addEventListener('click', async () => {
-			console.log('[TTS-View] ▶ 朗读 按钮点击');
 			const mdView = getMarkdownView();
 			if (!mdView) {
 				new Notice('请先打开一个笔记文件');
@@ -306,24 +301,17 @@ export class SidebarHomeView extends ItemView {
 			const sel = mdView.getSelection();
 			const fullText = mdView.getValue();
 			if (sel) {
-				console.log('[TTS-View] 有选中文本, 长度=', sel.length);
 				await player.playFromSelection(fullText, sel);
 			} else {
-				console.log('[TTS-View] 无选中, 朗读全文, 长度=', fullText.length);
-				await player.playFullNote(fullText);
+				// 无选区时从光标所在句开始
+				await player.playFullNote(fullText, mdView.getCursorOffset());
 			}
 		});
 
-		pauseBtn.addEventListener('click', () => {
-			console.log('[TTS-View] ⏸ 暂停按钮点击, state=', player.getState());
+		toggleBtn.addEventListener('click', () => {
 			const state = player.getState();
 			if (state === 'playing') player.pause();
 			else if (state === 'paused') player.resume();
-		});
-
-		stopBtn.addEventListener('click', () => {
-			console.log('[TTS-View] ⏹ 停止按钮点击');
-			player.stop();
 		});
 
 		updateUI();
@@ -339,7 +327,7 @@ export class SidebarHomeView extends ItemView {
 	) {
 		const card = container.createDiv({ cls: `sidebar-home-card sidebar-home-status-card ${colorClass}` });
 		card.createSpan({ cls: 'sidebar-home-status-emoji', text: emoji });
-		const nameEl = card.createSpan({ cls: 'sidebar-home-status-name', text: name });
+		card.createSpan({ cls: 'sidebar-home-status-name', text: name });
 		const countEl = card.createSpan({ cls: 'sidebar-home-status-count', text: '...' });
 
 		// 先显示缓存值（避免闪烁）
