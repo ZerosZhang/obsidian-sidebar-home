@@ -206,7 +206,7 @@ export class SidebarHomeView extends ItemView {
 		const speedBtn = titleRow.createEl('button', { cls: 'tts-speed-chip' });
 
 		const SPEED_PRESETS = [0.75, 1, 1.25, 1.5, 2];
-		const speedLabel = (v: number) => `${v}×`;
+		const speedLabel = (v: number) => `${v} ×`;
 		const renderSpeed = () => {
 			const v = this.plugin.settings.ttsSpeed;
 			speedBtn.setText(speedLabel(v));

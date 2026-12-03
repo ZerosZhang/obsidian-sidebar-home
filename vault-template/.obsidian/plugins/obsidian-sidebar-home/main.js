@@ -15534,6 +15534,7 @@ var DEFAULT_SETTINGS = {
   ttsVoice: "",
   ttsEdgeVoice: "zh-CN-XiaoxiaoNeural",
   ttsSpeed: 1,
+  ttsPrefetch: 3,
   ttsHighlightColor: "#FFFACD",
   // Excel 预览
   excelPreviewEnabled: true,
@@ -17262,6 +17263,10 @@ var SidebarHomeSettingTab = class extends import_obsidian5.PluginSettingTab {
       this.plugin.settings.ttsSpeed = value;
       await this.plugin.saveSettings();
     }));
+    new import_obsidian5.Setting(container).setName("\u9884\u751F\u6210\u6279\u6570").setDesc("\u5F53\u524D\u6279\u4E4B\u540E\u9884\u5148\u751F\u6210\u51E0\u6279\uFF081~10\uFF09\u3002\u6570\u503C\u8D8A\u5927\u8D8A\u4E0D\u5BB9\u6613\u5728\u6362\u6BB5\u65F6\u7B49\u5F85\uFF0C\u4F46\u4F1A\u591A\u5360\u4E00\u70B9\u5185\u5B58").addSlider((slider) => slider.setLimits(1, 10, 1).setValue(this.plugin.settings.ttsPrefetch).setDynamicTooltip().onChange(async (value) => {
+      this.plugin.settings.ttsPrefetch = value;
+      await this.plugin.saveSettings();
+    }));
     let colorInput;
     let colorPicker;
     const isHexColor = (value) => /^#[0-9a-fA-F]{6}$/.test(value);
@@ -17536,7 +17541,7 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
     titleRow.createDiv({ cls: "sidebar-home-section-title tts-card-title", text: "\u{1F50A} \u8BED\u97F3\u6717\u8BFB" });
     const speedBtn = titleRow.createEl("button", { cls: "tts-speed-chip" });
     const SPEED_PRESETS = [0.75, 1, 1.25, 1.5, 2];
-    const speedLabel = (v) => `${v}\xD7`;
+    const speedLabel = (v) => `${v} \xD7`;
     const renderSpeed = () => {
       const v = this.plugin.settings.ttsSpeed;
       speedBtn.setText(speedLabel(v));
@@ -18124,7 +18129,6 @@ function findInRawSkippingHtml(raw, pattern, from) {
 
 // src/tts/tts-player.ts
 var BATCH_SIZE = 5;
-var LOOKAHEAD = 2;
 var TtsPlayer = class {
   constructor(app, settings) {
     this.audioEl = null;
@@ -18144,6 +18148,8 @@ var TtsPlayer = class {
     this.playSession = 0;
     /** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
     this.pendingResolve = null;
+    /** 已创建但尚未播放完的对象 URL，stop() 时统一回收 */
+    this.preparedUrls = /* @__PURE__ */ new Set();
     // 回调
     this.onStateChange = null;
     this.onSentenceChange = null;
@@ -18183,7 +18189,7 @@ var TtsPlayer = class {
     (_a = this.onStateChange) == null ? void 0 : _a.call(this, state);
   }
   async playFullNote(mdText, startOffset) {
-    var _a, _b;
+    var _a, _b, _c;
     this.stop();
     this.aborted = false;
     const session = this.playSession;
@@ -18217,6 +18223,28 @@ var TtsPlayer = class {
     const generated = /* @__PURE__ */ new Map();
     let nextToGen = 0;
     let prefetchChain = Promise.resolve();
+    const lookahead = Math.max(1, Math.floor(this.settings.ttsPrefetch || 3));
+    const prepared = /* @__PURE__ */ new Map();
+    let playingIndex = -1;
+    const prepare = (idx) => {
+      if (prepared.has(idx))
+        return;
+      const b = generated.get(idx);
+      if (b)
+        prepared.set(idx, this.makePrepared(b));
+    };
+    const discardPreparedFrom = (idx) => {
+      for (const [i, pr] of Array.from(prepared.entries())) {
+        if (i >= idx) {
+          try {
+            URL.revokeObjectURL(pr.url);
+          } catch (e) {
+          }
+          this.preparedUrls.delete(pr.url);
+          prepared.delete(i);
+        }
+      }
+    };
     const generateChunk = async (k) => {
       console.log("[TTS-Player] \u751F\u6210\u6279\u6B21", k + 1, "/", chunks.length);
       return generateEdgeTts(this.buildSsmlFromText(chunks[k].sig), {
@@ -18236,6 +18264,8 @@ var TtsPlayer = class {
           return false;
         generated.set(k, buf);
         nextToGen = Math.max(nextToGen, k + 1);
+        if (k === playingIndex + 1)
+          prepare(k);
         return true;
       } catch (e) {
         console.error("[TTS-Player] \u6279\u6B21\u751F\u6210\u5931\u8D25", k, e);
@@ -18267,7 +18297,7 @@ var TtsPlayer = class {
         if (generated.has(k))
           return true;
         if (attempt % 20 === 0)
-          void prefetchTo(k + 1 + LOOKAHEAD);
+          void prefetchTo(k + 1 + lookahead);
         if (attempt === 8 || attempt === 30) {
           await tryGenerate(k);
         }
@@ -18281,7 +18311,7 @@ var TtsPlayer = class {
         return;
       generated.set(0, first);
       nextToGen = 1;
-      void prefetchTo(1 + LOOKAHEAD);
+      void prefetchTo(1 + lookahead);
       for (let k = 0; k < chunks.length; k++) {
         if (stale()) {
           this.clearHighlight();
@@ -18293,6 +18323,7 @@ var TtsPlayer = class {
             if (idx >= k)
               generated.delete(idx);
           }
+          discardPreparedFrom(k);
           if (k < nextToGen)
             nextToGen = k;
         }
@@ -18306,8 +18337,12 @@ var TtsPlayer = class {
         }
         const buf = generated.get(k);
         generated.delete(k);
-        void prefetchTo(k + 1 + LOOKAHEAD);
-        await this.playChunk(buf, k, chunks, stale);
+        const current = (_c = prepared.get(k)) != null ? _c : this.makePrepared(buf);
+        prepared.delete(k);
+        void prefetchTo(k + 1 + lookahead);
+        prepare(k + 1);
+        playingIndex = k;
+        await this.playChunk(buf, k, chunks, stale, current);
         if (stale()) {
           this.clearHighlight();
           return;
@@ -18323,18 +18358,19 @@ var TtsPlayer = class {
     }
   }
   /** 播放单批音频，按字符比例高亮批内句子 */
-  playChunk(buffer, chunkIndex, chunks, isStale) {
+  playChunk(buffer, chunkIndex, chunks, isStale, prepared) {
     return new Promise((resolve) => {
       if (isStale()) {
         resolve();
         return;
       }
-      const blob = new Blob([buffer], { type: "audio/mpeg" });
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
+      const audio = prepared ? prepared.audio : new Audio(URL.createObjectURL(new Blob([buffer], { type: "audio/mpeg" })));
+      const url = prepared ? prepared.url : audio.src;
+      this.preparedUrls.add(url);
       this.audioEl = audio;
       const finish = () => {
         URL.revokeObjectURL(url);
+        this.preparedUrls.delete(url);
         if (this.audioEl === audio)
           this.audioEl = null;
         if (this.pendingResolve === finish)
@@ -18454,6 +18490,13 @@ var TtsPlayer = class {
     (_a = this.pendingResolve) == null ? void 0 : _a.call(this);
     this.pendingResolve = null;
     window.speechSynthesis.cancel();
+    for (const url of this.preparedUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch (e) {
+      }
+    }
+    this.preparedUrls.clear();
     this.clearHighlight();
     this.setState("stopped");
     this.sentences = [];
@@ -18464,11 +18507,25 @@ var TtsPlayer = class {
   }
   cleanupAudio() {
     if (this.audioEl) {
-      if (this.audioEl.src.startsWith("blob:")) {
-        URL.revokeObjectURL(this.audioEl.src);
+      const src = this.audioEl.src;
+      if (src.startsWith("blob:")) {
+        URL.revokeObjectURL(src);
+        this.preparedUrls.delete(src);
       }
       this.audioEl = null;
     }
+  }
+  /** 用已有的 ArrayBuffer 创建并预加载一个 Audio，供换批时直接播放 */
+  makePrepared(buffer) {
+    const url = URL.createObjectURL(new Blob([buffer], { type: "audio/mpeg" }));
+    this.preparedUrls.add(url);
+    const audio = new Audio(url);
+    audio.preload = "auto";
+    try {
+      audio.load();
+    } catch (e) {
+    }
+    return { audio, url };
   }
   // ========== Web Speech 降级 ==========
   async playWithWebSpeech() {

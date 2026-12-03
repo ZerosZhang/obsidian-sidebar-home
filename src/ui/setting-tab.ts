@@ -860,6 +860,19 @@ export class SidebarHomeSettingTab extends PluginSettingTab {
 					await this.plugin.saveSettings();
 				}));
 
+		// 预生成批数
+		new Setting(container)
+			.setName('预生成批数')
+			.setDesc('当前批之后预先生成几批（1~10）。数值越大越不容易在换段时等待，但会多占一点内存')
+			.addSlider(slider => slider
+				.setLimits(1, 10, 1)
+				.setValue(this.plugin.settings.ttsPrefetch)
+				.setDynamicTooltip()
+				.onChange(async (value) => {
+					this.plugin.settings.ttsPrefetch = value;
+					await this.plugin.saveSettings();
+				}));
+
 		// 高亮背景色
 		let colorInput: HTMLInputElement;
 		let colorPicker: ColorComponent | undefined;

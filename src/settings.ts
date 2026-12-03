@@ -96,6 +96,8 @@ export interface SidebarHomeSettings {
 	ttsVoice: string;
 	ttsEdgeVoice: string;
 	ttsSpeed: number;
+	/** 当前批之后预先生成的批数（1~10） */
+	ttsPrefetch: number;
 	ttsHighlightColor: string;
 	// Excel 预览
 	excelPreviewEnabled: boolean;
@@ -132,6 +134,7 @@ export const DEFAULT_SETTINGS: SidebarHomeSettings = {
 	ttsVoice: '',
 	ttsEdgeVoice: 'zh-CN-XiaoxiaoNeural',
 	ttsSpeed: 1.0,
+	ttsPrefetch: 3,
 	ttsHighlightColor: '#FFFACD',
 	// Excel 预览
 	excelPreviewEnabled: true,

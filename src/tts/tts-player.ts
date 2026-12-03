@@ -1,7 +1,8 @@
 /**
  * TTS 播放器：调度 Edge-TTS 和 Web Speech，管理播放状态，控制编辑器高亮
  *
- * 生成策略：滑动窗口预取（当前批 + 后续 LOOKAHEAD 批），不再一次性生成全文。
+ * 生成策略：滑动窗口预取（当前批 + 后续 N 批，N 由设置决定），不再一次性生成全文。
+ * 换批前会预加载/预解码下一批音频，减少换段缓冲空档。
  * 播放前用“文本签名”校验当前批内容是否被编辑过，变了就重生成，
  * 保证朗读内容与高亮文本一致。
  */
@@ -22,8 +23,6 @@ export type PlayState = 'idle' | 'generating' | 'playing' | 'paused' | 'stopped'
 
 /** 每批句子数 */
 const BATCH_SIZE = 5;
-/** 额外预取的批数（滑动窗口大小 = 1 + LOOKAHEAD） */
-const LOOKAHEAD = 2;
 
 interface TtsChunk {
 	/** 起始句子全局下标 */
@@ -53,6 +52,8 @@ export class TtsPlayer {
 	private playSession = 0;
 	/** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
 	private pendingResolve: (() => void) | null = null;
+	/** 已创建但尚未播放完的对象 URL，stop() 时统一回收 */
+	private preparedUrls = new Set<string>();
 
 	// 回调
 	onStateChange: ((state: PlayState) => void) | null = null;
@@ -141,6 +142,25 @@ export class TtsPlayer {
 		const generated = new Map<number, ArrayBuffer>();
 		let nextToGen = 0;
 		let prefetchChain: Promise<void> = Promise.resolve();
+		const lookahead = Math.max(1, Math.floor(this.settings.ttsPrefetch || 3));
+		const prepared = new Map<number, { audio: HTMLAudioElement; url: string }>();
+		let playingIndex = -1;
+
+		const prepare = (idx: number) => {
+			if (prepared.has(idx)) return;
+			const b = generated.get(idx);
+			if (b) prepared.set(idx, this.makePrepared(b));
+		};
+
+		const discardPreparedFrom = (idx: number) => {
+			for (const [i, pr] of Array.from(prepared.entries())) {
+				if (i >= idx) {
+					try { URL.revokeObjectURL(pr.url); } catch { /* 忽略 */ }
+					this.preparedUrls.delete(pr.url);
+					prepared.delete(i);
+				}
+			}
+		};
 
 		const generateChunk = async (k: number): Promise<ArrayBuffer> => {
 			console.log('[TTS-Player] 生成批次', k + 1, '/', chunks.length);
@@ -160,6 +180,7 @@ export class TtsPlayer {
 				if (stale()) return false;
 				generated.set(k, buf);
 				nextToGen = Math.max(nextToGen, k + 1);
+				if (k === playingIndex + 1) prepare(k);
 				return true;
 			} catch (e) {
 				console.error('[TTS-Player] 批次生成失败', k, e);
@@ -187,7 +208,7 @@ export class TtsPlayer {
 			for (let attempt = 0; attempt < 120; attempt++) {
 				if (stale()) return false;
 				if (generated.has(k)) return true;
-				if (attempt % 20 === 0) void prefetchTo(k + 1 + LOOKAHEAD);
+				if (attempt % 20 === 0) void prefetchTo(k + 1 + lookahead);
 				if (attempt === 8 || attempt === 30) {
 					await tryGenerate(k);
 				}
@@ -202,7 +223,7 @@ export class TtsPlayer {
 			if (stale()) return;
 			generated.set(0, first);
 			nextToGen = 1;
-			void prefetchTo(1 + LOOKAHEAD);
+			void prefetchTo(1 + lookahead);
 
 			for (let k = 0; k < chunks.length; k++) {
 				if (stale()) { this.clearHighlight(); return; }
@@ -213,6 +234,7 @@ export class TtsPlayer {
 					for (const idx of Array.from(generated.keys())) {
 						if (idx >= k) generated.delete(idx);
 					}
+					discardPreparedFrom(k);
 					if (k < nextToGen) nextToGen = k;
 				}
 
@@ -228,11 +250,17 @@ export class TtsPlayer {
 				const buf = generated.get(k)!;
 				generated.delete(k);
 
+				// 当前批直接用预加载好的 Audio；同时预加载下一批
+				const current = prepared.get(k) ?? this.makePrepared(buf);
+				prepared.delete(k);
+
 				// 后台继续预取后续窗口
-				void prefetchTo(k + 1 + LOOKAHEAD);
+				void prefetchTo(k + 1 + lookahead);
+				prepare(k + 1);
 
 				// 播放当前批
-				await this.playChunk(buf, k, chunks, stale);
+				playingIndex = k;
+				await this.playChunk(buf, k, chunks, stale, current);
 				if (stale()) { this.clearHighlight(); return; }
 			}
 
@@ -247,17 +275,20 @@ export class TtsPlayer {
 	}
 
 	/** 播放单批音频，按字符比例高亮批内句子 */
-	private playChunk(buffer: ArrayBuffer, chunkIndex: number, chunks: TtsChunk[], isStale: () => boolean): Promise<void> {
+	private playChunk(buffer: ArrayBuffer, chunkIndex: number, chunks: TtsChunk[], isStale: () => boolean, prepared?: { audio: HTMLAudioElement; url: string }): Promise<void> {
 		return new Promise<void>((resolve) => {
 			if (isStale()) { resolve(); return; }
 
-			const blob = new Blob([buffer], { type: 'audio/mpeg' });
-			const url = URL.createObjectURL(blob);
-			const audio = new Audio(url);
+			const audio = prepared
+				? prepared.audio
+				: new Audio(URL.createObjectURL(new Blob([buffer], { type: 'audio/mpeg' })));
+			const url = prepared ? prepared.url : audio.src;
+			this.preparedUrls.add(url);
 			this.audioEl = audio;
 
 			const finish = () => {
 				URL.revokeObjectURL(url);
+				this.preparedUrls.delete(url);
 				if (this.audioEl === audio) this.audioEl = null;
 				if (this.pendingResolve === finish) this.pendingResolve = null;
 				resolve();
@@ -384,6 +415,10 @@ export class TtsPlayer {
 		this.pendingResolve = null;
 
 		window.speechSynthesis.cancel();
+		for (const url of this.preparedUrls) {
+			try { URL.revokeObjectURL(url); } catch { /* 忽略 */ }
+		}
+		this.preparedUrls.clear();
 		this.clearHighlight();
 		this.setState('stopped');
 		this.sentences = [];
@@ -395,11 +430,23 @@ export class TtsPlayer {
 
 	private cleanupAudio() {
 		if (this.audioEl) {
-			if (this.audioEl.src.startsWith('blob:')) {
-				URL.revokeObjectURL(this.audioEl.src);
+			const src = this.audioEl.src;
+			if (src.startsWith('blob:')) {
+				URL.revokeObjectURL(src);
+				this.preparedUrls.delete(src);
 			}
 			this.audioEl = null;
 		}
+	}
+
+	/** 用已有的 ArrayBuffer 创建并预加载一个 Audio，供换批时直接播放 */
+	private makePrepared(buffer: ArrayBuffer): { audio: HTMLAudioElement; url: string } {
+		const url = URL.createObjectURL(new Blob([buffer], { type: 'audio/mpeg' }));
+		this.preparedUrls.add(url);
+		const audio = new Audio(url);
+		audio.preload = 'auto';
+		try { audio.load(); } catch { /* 忽略预加载失败 */ }
+		return { audio, url };
 	}
 
 	// ========== Web Speech 降级 ==========
