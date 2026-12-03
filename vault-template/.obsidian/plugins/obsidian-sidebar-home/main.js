@@ -18194,6 +18194,18 @@ var TtsPlayer = class {
         pitch: "+0Hz"
       });
     };
+    const tryGenerate = async (k) => {
+      if (generated.has(k))
+        return true;
+      try {
+        generated.set(k, await generateChunk(k));
+        nextToGen = Math.max(nextToGen, k + 1);
+        return true;
+      } catch (e) {
+        console.error("[TTS-Player] \u6279\u6B21\u751F\u6210\u5931\u8D25", k, e);
+        return false;
+      }
+    };
     const prefetchTo = (targetExclusive) => {
       const end = Math.min(targetExclusive, chunks.length);
       prefetchChain = prefetchChain.then(async () => {
@@ -18201,45 +18213,58 @@ var TtsPlayer = class {
           if (this.aborted)
             return;
           const k = nextToGen;
-          if (!generated.has(k)) {
-            try {
-              generated.set(k, await generateChunk(k));
-            } catch (e) {
-              console.error("[TTS-Player] \u6279\u6B21\u751F\u6210\u5931\u8D25", k, e);
-            }
+          if (generated.has(k)) {
+            nextToGen = k + 1;
+            continue;
           }
-          nextToGen = k + 1;
+          const ok = await tryGenerate(k);
+          if (!ok)
+            return;
         }
       });
       return prefetchChain;
+    };
+    const ensureChunk = async (k) => {
+      for (let attempt = 0; attempt < 120; attempt++) {
+        if (this.aborted)
+          return false;
+        if (generated.has(k))
+          return true;
+        if (attempt % 20 === 0)
+          void prefetchTo(k + 1 + LOOKAHEAD);
+        if (attempt === 8 || attempt === 30) {
+          await tryGenerate(k);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return generated.has(k);
     };
     try {
       generated.set(0, await generateChunk(0));
       nextToGen = 1;
       void prefetchTo(1 + LOOKAHEAD);
+      const norm = (s) => s.replace(/\s+/g, "");
       for (let k = 0; k < chunks.length; k++) {
         if (this.aborted) {
           this.clearHighlight();
           return;
         }
         const nowSig = this.computeChunkSignature(chunks[k]);
-        if (nowSig !== chunks[k].sig) {
+        if (norm(nowSig) !== norm(chunks[k].sig)) {
           chunks[k].sig = nowSig;
           generated.delete(k);
           if (k < nextToGen)
             nextToGen = k;
         }
-        void prefetchTo(k + 1 + LOOKAHEAD);
-        while (!generated.has(k)) {
-          if (this.aborted) {
-            this.clearHighlight();
-            return;
-          }
-          void prefetchTo(k + 1 + LOOKAHEAD);
-          await new Promise((r) => setTimeout(r, 100));
+        const ready = await ensureChunk(k);
+        if (!ready) {
+          new import_obsidian7.Notice("\u6717\u8BFB\u4E2D\u65AD\uFF1A\u97F3\u9891\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
+          this.setState("stopped");
+          return;
         }
         const buf = generated.get(k);
         generated.delete(k);
+        void prefetchTo(k + 1 + LOOKAHEAD);
         await this.playChunk(buf, k, chunks);
         if (this.aborted) {
           this.clearHighlight();

@@ -139,24 +139,46 @@ export class TtsPlayer {
 			});
 		};
 
-		// 单一串行预取链：保证同一时刻只有一个生成任务，且只生成到 target（不含）
+		// 生成单批；失败返回 false，保留 nextToGen 以便重试
+		const tryGenerate = async (k: number): Promise<boolean> => {
+			if (generated.has(k)) return true;
+			try {
+				generated.set(k, await generateChunk(k));
+				nextToGen = Math.max(nextToGen, k + 1);
+				return true;
+			} catch (e) {
+				console.error('[TTS-Player] 批次生成失败', k, e);
+				return false;
+			}
+		};
+
+		// 单一串行预取链：同一时刻只有一个生成任务；失败时保留游标，后续重试
 		const prefetchTo = (targetExclusive: number) => {
 			const end = Math.min(targetExclusive, chunks.length);
 			prefetchChain = prefetchChain.then(async () => {
 				while (nextToGen < end) {
 					if (this.aborted) return;
 					const k = nextToGen;
-					if (!generated.has(k)) {
-						try {
-							generated.set(k, await generateChunk(k));
-						} catch (e) {
-							console.error('[TTS-Player] 批次生成失败', k, e);
-						}
-					}
-					nextToGen = k + 1;
+					if (generated.has(k)) { nextToGen = k + 1; continue; }
+					const ok = await tryGenerate(k);
+					if (!ok) return; // 保留 nextToGen，下次再试
 				}
 			});
 			return prefetchChain;
+		};
+
+		// 确保某批就绪：先靠预取；超过一定时间仍缺就同步重试，避免无限等待
+		const ensureChunk = async (k: number): Promise<boolean> => {
+			for (let attempt = 0; attempt < 120; attempt++) {
+				if (this.aborted) return false;
+				if (generated.has(k)) return true;
+				if (attempt % 20 === 0) void prefetchTo(k + 1 + LOOKAHEAD);
+				if (attempt === 8 || attempt === 30) {
+					await tryGenerate(k);
+				}
+				await new Promise(r => setTimeout(r, 100));
+			}
+			return generated.has(k);
 		};
 
 		try {
@@ -165,29 +187,32 @@ export class TtsPlayer {
 			nextToGen = 1;
 			void prefetchTo(1 + LOOKAHEAD);
 
+			const norm = (s: string) => s.replace(/\s+/g, '');
+
 			for (let k = 0; k < chunks.length; k++) {
 				if (this.aborted) { this.clearHighlight(); return; }
 
-				// 1) 签名校验：本批文本被编辑过就丢弃旧音频，按当前文本重生成
+				// 1) 签名校验：忽略空白差异，避免纯格式/着色改动触发重生成
 				const nowSig = this.computeChunkSignature(chunks[k]);
-				if (nowSig !== chunks[k].sig) {
+				if (norm(nowSig) !== norm(chunks[k].sig)) {
 					chunks[k].sig = nowSig;
 					generated.delete(k);
 					if (k < nextToGen) nextToGen = k; // 让预取链回头重做这一批
 				}
 
-				// 2) 只预取到「当前批 + LOOKAHEAD」，绝不越界
-				void prefetchTo(k + 1 + LOOKAHEAD);
-
-				// 3) 等待本批就绪
-				while (!generated.has(k)) {
-					if (this.aborted) { this.clearHighlight(); return; }
-					void prefetchTo(k + 1 + LOOKAHEAD);
-					await new Promise(r => setTimeout(r, 100));
+				// 2) 等待本批就绪（带重试与超时，不会死等）
+				const ready = await ensureChunk(k);
+				if (!ready) {
+					new Notice('朗读中断：音频生成失败，请重试');
+					this.setState('stopped');
+					return;
 				}
 
 				const buf = generated.get(k)!;
 				generated.delete(k);
+
+				// 3) 后台继续预取后续窗口
+				void prefetchTo(k + 1 + LOOKAHEAD);
 
 				// 4) 播放当前批
 				await this.playChunk(buf, k, chunks);
