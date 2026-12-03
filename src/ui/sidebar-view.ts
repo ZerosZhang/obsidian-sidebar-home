@@ -201,7 +201,28 @@ export class SidebarHomeView extends ItemView {
 	renderAudioControls(container: HTMLElement) {
 		const section = container.createDiv({ cls: 'sidebar-home-section tts-audio-section' });
 		const card = section.createDiv({ cls: 'tts-audio-card' });
-		card.createDiv({ cls: 'sidebar-home-section-title tts-card-title', text: '🔊 语音朗读' });
+		const titleRow = card.createDiv({ cls: 'tts-title-row' });
+		titleRow.createDiv({ cls: 'sidebar-home-section-title tts-card-title', text: '🔊 语音朗读' });
+		const speedBtn = titleRow.createEl('button', { cls: 'tts-speed-chip' });
+
+		const SPEED_PRESETS = [0.75, 1, 1.25, 1.5, 2];
+		const speedLabel = (v: number) => `${v}×`;
+		const renderSpeed = () => {
+			const v = this.plugin.settings.ttsSpeed;
+			speedBtn.setText(speedLabel(v));
+			speedBtn.title = `语速：${speedLabel(v)}（点击切换）`;
+		};
+		renderSpeed();
+
+		speedBtn.addEventListener('click', () => {
+			const cur = this.plugin.settings.ttsSpeed;
+			let i = SPEED_PRESETS.findIndex(s => Math.abs(s - cur) < 0.001);
+			const next = SPEED_PRESETS[(i + 1) % SPEED_PRESETS.length];
+			this.plugin.ttsPlayer.setSpeed(next);
+			speedBtn.setText(speedLabel(next));
+			speedBtn.title = `语速：${speedLabel(next)}（点击切换）`;
+			this.plugin.saveSettings();
+		});
 
 		const panel = card.createDiv({ cls: 'tts-audio-panel' });
 

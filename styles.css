@@ -627,6 +627,41 @@
 	margin-bottom: 10px;
 }
 
+.tts-title-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-bottom: 10px;
+}
+
+.tts-title-row .tts-card-title {
+	margin-bottom: 0;
+}
+
+/* 语速胶囊：点击循环切换预设；固定宽度避免切换时抖动 */
+.tts-speed-chip {
+	flex: 0 0 auto;
+	width: 46px;
+	box-sizing: border-box;
+	padding: 0;
+	text-align: center;
+	font-size: 11px;
+	line-height: 20px;
+	border-radius: 6px;
+	border: 1px solid var(--background-modifier-border);
+	background-color: var(--background-secondary-alt);
+	color: var(--text-muted);
+	cursor: pointer;
+	box-shadow: none;
+	font-variant-numeric: tabular-nums;
+}
+
+.tts-speed-chip:hover {
+	color: var(--text-normal);
+	border-color: var(--interactive-accent);
+}
+
 .tts-progress-row {
 	display: flex;
 	align-items: center;

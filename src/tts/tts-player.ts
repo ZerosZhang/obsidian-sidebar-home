@@ -47,6 +47,8 @@ export class TtsPlayer {
 	private activeCm: EditorView | null = null;
 	/** 本次朗读起点在整篇文档中的字符偏移，用于整篇进度百分比 */
 	private startAnchorOffset: number = 0;
+	/** 语速被修改过：下一批起按新语速重新生成 */
+	private speedDirty = false;
 	/** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
 	private pendingResolve: (() => void) | null = null;
 
@@ -61,6 +63,12 @@ export class TtsPlayer {
 
 	getState(): PlayState {
 		return this.state;
+	}
+
+	/** 更新语速；播放中时让后续批次按新语速重新生成 */
+	setSpeed(speed: number) {
+		this.settings.ttsSpeed = speed;
+		this.speedDirty = true;
 	}
 
 	/**
@@ -191,6 +199,15 @@ export class TtsPlayer {
 
 			for (let k = 0; k < chunks.length; k++) {
 				if (this.aborted) { this.clearHighlight(); return; }
+
+				// 语速被修改：丢弃当前及后续已生成的音频，按新语速重做
+				if (this.speedDirty) {
+					this.speedDirty = false;
+					for (const idx of Array.from(generated.keys())) {
+						if (idx >= k) generated.delete(idx);
+					}
+					if (k < nextToGen) nextToGen = k;
+				}
 
 				// 1) 签名校验：忽略空白差异，避免纯格式/着色改动触发重生成
 				const nowSig = this.computeChunkSignature(chunks[k]);

@@ -17533,7 +17533,26 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
   renderAudioControls(container) {
     const section = container.createDiv({ cls: "sidebar-home-section tts-audio-section" });
     const card = section.createDiv({ cls: "tts-audio-card" });
-    card.createDiv({ cls: "sidebar-home-section-title tts-card-title", text: "\u{1F50A} \u8BED\u97F3\u6717\u8BFB" });
+    const titleRow = card.createDiv({ cls: "tts-title-row" });
+    titleRow.createDiv({ cls: "sidebar-home-section-title tts-card-title", text: "\u{1F50A} \u8BED\u97F3\u6717\u8BFB" });
+    const speedBtn = titleRow.createEl("button", { cls: "tts-speed-chip" });
+    const SPEED_PRESETS = [0.75, 1, 1.25, 1.5, 2];
+    const speedLabel = (v) => `${v}\xD7`;
+    const renderSpeed = () => {
+      const v = this.plugin.settings.ttsSpeed;
+      speedBtn.setText(speedLabel(v));
+      speedBtn.title = `\u8BED\u901F\uFF1A${speedLabel(v)}\uFF08\u70B9\u51FB\u5207\u6362\uFF09`;
+    };
+    renderSpeed();
+    speedBtn.addEventListener("click", () => {
+      const cur = this.plugin.settings.ttsSpeed;
+      let i = SPEED_PRESETS.findIndex((s) => Math.abs(s - cur) < 1e-3);
+      const next = SPEED_PRESETS[(i + 1) % SPEED_PRESETS.length];
+      this.plugin.ttsPlayer.setSpeed(next);
+      speedBtn.setText(speedLabel(next));
+      speedBtn.title = `\u8BED\u901F\uFF1A${speedLabel(next)}\uFF08\u70B9\u51FB\u5207\u6362\uFF09`;
+      this.plugin.saveSettings();
+    });
     const panel = card.createDiv({ cls: "tts-audio-panel" });
     const progressRow = panel.createDiv({ cls: "tts-progress-row" });
     const progressBar = progressRow.createDiv({ cls: "tts-progress-bar" });
@@ -18118,6 +18137,8 @@ var TtsPlayer = class {
     this.activeCm = null;
     /** 本次朗读起点在整篇文档中的字符偏移，用于整篇进度百分比 */
     this.startAnchorOffset = 0;
+    /** 语速被修改过：下一批起按新语速重新生成 */
+    this.speedDirty = false;
     /** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
     this.pendingResolve = null;
     // 回调
@@ -18128,6 +18149,11 @@ var TtsPlayer = class {
   }
   getState() {
     return this.state;
+  }
+  /** 更新语速；播放中时让后续批次按新语速重新生成 */
+  setSpeed(speed) {
+    this.settings.ttsSpeed = speed;
+    this.speedDirty = true;
   }
   /**
    * 整篇文档进度百分比：按当前句子在全文中的字符位置计算，
@@ -18248,6 +18274,15 @@ var TtsPlayer = class {
         if (this.aborted) {
           this.clearHighlight();
           return;
+        }
+        if (this.speedDirty) {
+          this.speedDirty = false;
+          for (const idx of Array.from(generated.keys())) {
+            if (idx >= k)
+              generated.delete(idx);
+          }
+          if (k < nextToGen)
+            nextToGen = k;
         }
         const nowSig = this.computeChunkSignature(chunks[k]);
         if (norm(nowSig) !== norm(chunks[k].sig)) {
