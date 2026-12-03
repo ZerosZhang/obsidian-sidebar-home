@@ -49,6 +49,8 @@ export class TtsPlayer {
 	private startAnchorOffset: number = 0;
 	/** 语速被修改过：下一批起按新语速重新生成 */
 	private speedDirty = false;
+	/** 播放会话号：每次停止/重新朗读都 +1，用于让旧会话的异步流程立即失效 */
+	private playSession = 0;
 	/** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
 	private pendingResolve: (() => void) | null = null;
 
@@ -102,6 +104,8 @@ export class TtsPlayer {
 	async playFullNote(mdText: string, startOffset?: number) {
 		this.stop();
 		this.aborted = false;
+		const session = this.playSession;
+		const stale = () => this.aborted || session !== this.playSession;
 
 		const baseOffset = startOffset && startOffset > 0 ? startOffset : 0;
 		const baseMd = baseOffset ? mdText.slice(baseOffset) : mdText;
@@ -149,9 +153,12 @@ export class TtsPlayer {
 
 		// 生成单批；失败返回 false，保留 nextToGen 以便重试
 		const tryGenerate = async (k: number): Promise<boolean> => {
+			if (stale()) return false;
 			if (generated.has(k)) return true;
 			try {
-				generated.set(k, await generateChunk(k));
+				const buf = await generateChunk(k);
+				if (stale()) return false;
+				generated.set(k, buf);
 				nextToGen = Math.max(nextToGen, k + 1);
 				return true;
 			} catch (e) {
@@ -165,7 +172,7 @@ export class TtsPlayer {
 			const end = Math.min(targetExclusive, chunks.length);
 			prefetchChain = prefetchChain.then(async () => {
 				while (nextToGen < end) {
-					if (this.aborted) return;
+					if (stale()) return;
 					const k = nextToGen;
 					if (generated.has(k)) { nextToGen = k + 1; continue; }
 					const ok = await tryGenerate(k);
@@ -178,7 +185,7 @@ export class TtsPlayer {
 		// 确保某批就绪：先靠预取；超过一定时间仍缺就同步重试，避免无限等待
 		const ensureChunk = async (k: number): Promise<boolean> => {
 			for (let attempt = 0; attempt < 120; attempt++) {
-				if (this.aborted) return false;
+				if (stale()) return false;
 				if (generated.has(k)) return true;
 				if (attempt % 20 === 0) void prefetchTo(k + 1 + LOOKAHEAD);
 				if (attempt === 8 || attempt === 30) {
@@ -191,14 +198,14 @@ export class TtsPlayer {
 
 		try {
 			// 首块同步生成，尽快出声
-			generated.set(0, await generateChunk(0));
+			const first = await generateChunk(0);
+			if (stale()) return;
+			generated.set(0, first);
 			nextToGen = 1;
 			void prefetchTo(1 + LOOKAHEAD);
 
-			const norm = (s: string) => s.replace(/\s+/g, '');
-
 			for (let k = 0; k < chunks.length; k++) {
-				if (this.aborted) { this.clearHighlight(); return; }
+				if (stale()) { this.clearHighlight(); return; }
 
 				// 语速被修改：丢弃当前及后续已生成的音频，按新语速重做
 				if (this.speedDirty) {
@@ -209,17 +216,10 @@ export class TtsPlayer {
 					if (k < nextToGen) nextToGen = k;
 				}
 
-				// 1) 签名校验：忽略空白差异，避免纯格式/着色改动触发重生成
-				const nowSig = this.computeChunkSignature(chunks[k]);
-				if (norm(nowSig) !== norm(chunks[k].sig)) {
-					chunks[k].sig = nowSig;
-					generated.delete(k);
-					if (k < nextToGen) nextToGen = k; // 让预取链回头重做这一批
-				}
-
-				// 2) 等待本批就绪（带重试与超时，不会死等）
+				// 等待本批就绪（带重试与超时，不会死等）
 				const ready = await ensureChunk(k);
 				if (!ready) {
+					if (stale()) return;
 					new Notice('朗读中断：音频生成失败，请重试');
 					this.setState('stopped');
 					return;
@@ -228,12 +228,12 @@ export class TtsPlayer {
 				const buf = generated.get(k)!;
 				generated.delete(k);
 
-				// 3) 后台继续预取后续窗口
+				// 后台继续预取后续窗口
 				void prefetchTo(k + 1 + LOOKAHEAD);
 
-				// 4) 播放当前批
-				await this.playChunk(buf, k, chunks);
-				if (this.aborted) { this.clearHighlight(); return; }
+				// 播放当前批
+				await this.playChunk(buf, k, chunks, stale);
+				if (stale()) { this.clearHighlight(); return; }
 			}
 
 			this.clearHighlight();
@@ -247,9 +247,9 @@ export class TtsPlayer {
 	}
 
 	/** 播放单批音频，按字符比例高亮批内句子 */
-	private playChunk(buffer: ArrayBuffer, chunkIndex: number, chunks: TtsChunk[]): Promise<void> {
+	private playChunk(buffer: ArrayBuffer, chunkIndex: number, chunks: TtsChunk[], isStale: () => boolean): Promise<void> {
 		return new Promise<void>((resolve) => {
-			if (this.aborted) { resolve(); return; }
+			if (isStale()) { resolve(); return; }
 
 			const blob = new Blob([buffer], { type: 'audio/mpeg' });
 			const url = URL.createObjectURL(blob);
@@ -269,7 +269,7 @@ export class TtsPlayer {
 			const totalChars = chunkSents.reduce((s, t) => s + t.length, 0) || 1;
 
 			audio.addEventListener('timeupdate', () => {
-				if (this.aborted || this.audioEl !== audio || !audio.duration) return;
+				if (isStale() || this.audioEl !== audio || !audio.duration) return;
 				const progress = audio.currentTime / audio.duration;
 				let sum = 0;
 				for (let i = 0; i < chunkSents.length; i++) {
@@ -287,6 +287,7 @@ export class TtsPlayer {
 			});
 
 			const fail = (msg: string) => {
+				if (isStale()) { finish(); return; }
 				console.error('[TTS-Player] 播放失败:', msg);
 				// 不再继续往后生成，避免音频不可播时瞬间把整篇都请求完
 				this.aborted = true;
@@ -372,6 +373,7 @@ export class TtsPlayer {
 	}
 
 	stop() {
+		this.playSession++;
 		this.aborted = true;
 		if (this.audioEl) {
 			this.audioEl.pause();
@@ -500,22 +502,6 @@ export class TtsPlayer {
 			}
 		}
 		return null;
-	}
-
-	/** 读取当前（可能已被编辑）的一批文本签名 */
-	private computeChunkSignature(chunk: TtsChunk): string {
-		const cm = this.activeCm;
-		if (!cm) return chunk.sig;
-		const anchors = getSentenceAnchors(cm);
-		const start = chunk.start;
-		const end = Math.min(start + chunk.count, anchors.length);
-		if (anchors.length === 0 || !anchors[start] || !anchors[end - 1]) return chunk.sig;
-		const docLen = cm.state.doc.length;
-		const from = Math.max(0, Math.min(anchors[start].from, docLen));
-		const to = Math.max(from, Math.min(anchors[end - 1].to, docLen));
-		const raw = cm.state.doc.sliceString(from, to);
-		const sig = cleanMarkdownForTts(raw);
-		return sig || chunk.sig;
 	}
 
 	private highlightSentence(index: number) {

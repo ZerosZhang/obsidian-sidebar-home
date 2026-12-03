@@ -237,7 +237,7 @@ export class SidebarHomeView extends ItemView {
 
 		const readBtn = btnRow.createEl('button', {
 			cls: 'tts-btn tts-btn--start',
-			text: '▶ 朗读',
+			text: '开始朗读',
 		});
 
 		const toggleBtn = btnRow.createEl('button', {
@@ -297,6 +297,8 @@ export class SidebarHomeView extends ItemView {
 			progressPct.setText(`${pct}%`);
 			progressBar.classList.toggle('is-generating', state === 'generating');
 			progressBar.classList.toggle('is-paused', state === 'paused');
+			toggleBtn.classList.toggle('tts-btn--pause', state === 'playing');
+			toggleBtn.classList.toggle('tts-btn--resume', state === 'paused');
 
 			if (state === 'playing') {
 				toggleBtn.setText('⏸ 暂停');

@@ -17561,7 +17561,7 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
     const btnRow = panel.createDiv({ cls: "tts-btn-row" });
     const readBtn = btnRow.createEl("button", {
       cls: "tts-btn tts-btn--start",
-      text: "\u25B6 \u6717\u8BFB"
+      text: "\u5F00\u59CB\u6717\u8BFB"
     });
     const toggleBtn = btnRow.createEl("button", {
       cls: "tts-btn tts-btn--toggle",
@@ -17611,6 +17611,8 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
       progressPct.setText(`${pct}%`);
       progressBar.classList.toggle("is-generating", state === "generating");
       progressBar.classList.toggle("is-paused", state === "paused");
+      toggleBtn.classList.toggle("tts-btn--pause", state === "playing");
+      toggleBtn.classList.toggle("tts-btn--resume", state === "paused");
       if (state === "playing") {
         toggleBtn.setText("\u23F8 \u6682\u505C");
         toggleBtn.disabled = false;
@@ -18139,6 +18141,8 @@ var TtsPlayer = class {
     this.startAnchorOffset = 0;
     /** 语速被修改过：下一批起按新语速重新生成 */
     this.speedDirty = false;
+    /** 播放会话号：每次停止/重新朗读都 +1，用于让旧会话的异步流程立即失效 */
+    this.playSession = 0;
     /** 当前音频播放 promise 的 resolve，stop() 时用于解除等待 */
     this.pendingResolve = null;
     // 回调
@@ -18183,6 +18187,8 @@ var TtsPlayer = class {
     var _a, _b;
     this.stop();
     this.aborted = false;
+    const session = this.playSession;
+    const stale = () => this.aborted || session !== this.playSession;
     const baseOffset = startOffset && startOffset > 0 ? startOffset : 0;
     const baseMd = baseOffset ? mdText.slice(baseOffset) : mdText;
     const plain = cleanMarkdownForTts(baseMd);
@@ -18221,10 +18227,15 @@ var TtsPlayer = class {
       });
     };
     const tryGenerate = async (k) => {
+      if (stale())
+        return false;
       if (generated.has(k))
         return true;
       try {
-        generated.set(k, await generateChunk(k));
+        const buf = await generateChunk(k);
+        if (stale())
+          return false;
+        generated.set(k, buf);
         nextToGen = Math.max(nextToGen, k + 1);
         return true;
       } catch (e) {
@@ -18236,7 +18247,7 @@ var TtsPlayer = class {
       const end = Math.min(targetExclusive, chunks.length);
       prefetchChain = prefetchChain.then(async () => {
         while (nextToGen < end) {
-          if (this.aborted)
+          if (stale())
             return;
           const k = nextToGen;
           if (generated.has(k)) {
@@ -18252,7 +18263,7 @@ var TtsPlayer = class {
     };
     const ensureChunk = async (k) => {
       for (let attempt = 0; attempt < 120; attempt++) {
-        if (this.aborted)
+        if (stale())
           return false;
         if (generated.has(k))
           return true;
@@ -18266,12 +18277,14 @@ var TtsPlayer = class {
       return generated.has(k);
     };
     try {
-      generated.set(0, await generateChunk(0));
+      const first = await generateChunk(0);
+      if (stale())
+        return;
+      generated.set(0, first);
       nextToGen = 1;
       void prefetchTo(1 + LOOKAHEAD);
-      const norm = (s) => s.replace(/\s+/g, "");
       for (let k = 0; k < chunks.length; k++) {
-        if (this.aborted) {
+        if (stale()) {
           this.clearHighlight();
           return;
         }
@@ -18284,15 +18297,10 @@ var TtsPlayer = class {
           if (k < nextToGen)
             nextToGen = k;
         }
-        const nowSig = this.computeChunkSignature(chunks[k]);
-        if (norm(nowSig) !== norm(chunks[k].sig)) {
-          chunks[k].sig = nowSig;
-          generated.delete(k);
-          if (k < nextToGen)
-            nextToGen = k;
-        }
         const ready = await ensureChunk(k);
         if (!ready) {
+          if (stale())
+            return;
           new import_obsidian7.Notice("\u6717\u8BFB\u4E2D\u65AD\uFF1A\u97F3\u9891\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5");
           this.setState("stopped");
           return;
@@ -18300,8 +18308,8 @@ var TtsPlayer = class {
         const buf = generated.get(k);
         generated.delete(k);
         void prefetchTo(k + 1 + LOOKAHEAD);
-        await this.playChunk(buf, k, chunks);
-        if (this.aborted) {
+        await this.playChunk(buf, k, chunks, stale);
+        if (stale()) {
           this.clearHighlight();
           return;
         }
@@ -18316,9 +18324,9 @@ var TtsPlayer = class {
     }
   }
   /** 播放单批音频，按字符比例高亮批内句子 */
-  playChunk(buffer, chunkIndex, chunks) {
+  playChunk(buffer, chunkIndex, chunks, isStale) {
     return new Promise((resolve) => {
-      if (this.aborted) {
+      if (isStale()) {
         resolve();
         return;
       }
@@ -18340,7 +18348,7 @@ var TtsPlayer = class {
       const totalChars = chunkSents.reduce((s, t) => s + t.length, 0) || 1;
       audio.addEventListener("timeupdate", () => {
         var _a;
-        if (this.aborted || this.audioEl !== audio || !audio.duration)
+        if (isStale() || this.audioEl !== audio || !audio.duration)
           return;
         const progress = audio.currentTime / audio.duration;
         let sum = 0;
@@ -18358,6 +18366,10 @@ var TtsPlayer = class {
         }
       });
       const fail = (msg) => {
+        if (isStale()) {
+          finish();
+          return;
+        }
         console.error("[TTS-Player] \u64AD\u653E\u5931\u8D25:", msg);
         this.aborted = true;
         this.cleanupAudio();
@@ -18434,6 +18446,7 @@ var TtsPlayer = class {
   }
   stop() {
     var _a;
+    this.playSession++;
     this.aborted = true;
     if (this.audioEl) {
       this.audioEl.pause();
@@ -18552,23 +18565,6 @@ var TtsPlayer = class {
       }
     }
     return null;
-  }
-  /** 读取当前（可能已被编辑）的一批文本签名 */
-  computeChunkSignature(chunk) {
-    const cm = this.activeCm;
-    if (!cm)
-      return chunk.sig;
-    const anchors = getSentenceAnchors(cm);
-    const start = chunk.start;
-    const end = Math.min(start + chunk.count, anchors.length);
-    if (anchors.length === 0 || !anchors[start] || !anchors[end - 1])
-      return chunk.sig;
-    const docLen = cm.state.doc.length;
-    const from = Math.max(0, Math.min(anchors[start].from, docLen));
-    const to = Math.max(from, Math.min(anchors[end - 1].to, docLen));
-    const raw = cm.state.doc.sliceString(from, to);
-    const sig = cleanMarkdownForTts(raw);
-    return sig || chunk.sig;
   }
   highlightSentence(index) {
     var _a, _b;

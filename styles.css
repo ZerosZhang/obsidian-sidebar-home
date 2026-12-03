@@ -745,6 +745,34 @@
 	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
+/* 暂停：红色；继续：绿色（用双类提高优先级，压过主题的 button 背景） */
+.tts-btn.tts-btn--pause {
+	background-color: var(--color-red, #d14343);
+	color: #fff;
+	border-color: var(--color-red, #d14343);
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.tts-btn.tts-btn--pause:hover {
+	opacity: 0.88;
+}
+
+.tts-btn.tts-btn--resume {
+	background-color: var(--color-green, #2e9e5b);
+	color: #fff;
+	border-color: var(--color-green, #2e9e5b);
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.tts-btn.tts-btn--resume:hover {
+	opacity: 0.88;
+}
+
+.tts-btn.tts-btn--pause:disabled,
+.tts-btn.tts-btn--resume:disabled {
+	opacity: 0.45;
+}
+
 .tts-btn--start:hover {
 	opacity: 0.85;
 }
