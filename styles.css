@@ -306,12 +306,23 @@
 }
 
 .sidebar-home-settings-drag-handle {
-	font-size: 14px;
-	color: var(--text-faint);
-	cursor: grab;
+	width: 14px;
+	height: 12px;
 	flex-shrink: 0;
-	line-height: 1;
-	user-select: none;
+	cursor: grab;
+	opacity: 0.7;
+	border-radius: 1px;
+	background-image: repeating-linear-gradient(
+		to bottom,
+		var(--text-faint) 0,
+		var(--text-faint) 2px,
+		transparent 2px,
+		transparent 5px
+	);
+}
+
+.sidebar-home-settings-drag-handle:hover {
+	opacity: 1;
 }
 
 .sidebar-home-settings-drag-handle:active {

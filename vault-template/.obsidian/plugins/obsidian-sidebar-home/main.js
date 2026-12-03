@@ -17052,10 +17052,8 @@ var SidebarHomeSettingTab = class extends import_obsidian5.PluginSettingTab {
       const row = container.createDiv({ cls: "sidebar-home-settings-link-row" });
       row.setAttribute("draggable", "true");
       row.setAttribute("data-index", String(i));
-      row.createSpan({
-        cls: "sidebar-home-settings-drag-handle",
-        text: "\u22EE\u22EE"
-      });
+      const dragHandle = row.createSpan({ cls: "sidebar-home-settings-drag-handle" });
+      dragHandle.setAttribute("aria-label", "\u62D6\u52A8\u6392\u5E8F");
       const pathInput = row.createEl("input", {
         cls: "sidebar-home-settings-input sidebar-home-settings-input-path",
         attr: { placeholder: "\u8DEF\u5F84", title: "\u7B14\u8BB0\u7684\u76F8\u5BF9\u8DEF\u5F84\uFF0C\u5982\uFF1A\u9879\u76EE\u7BA1\u7406/\u5468\u62A5.md" },

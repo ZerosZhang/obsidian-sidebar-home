@@ -554,11 +554,9 @@ export class SidebarHomeSettingTab extends PluginSettingTab {
 			row.setAttribute('draggable', 'true');
 			row.setAttribute('data-index', String(i));
 
-			// 拖拽手柄
-			row.createSpan({
-				cls: 'sidebar-home-settings-drag-handle',
-				text: '⋮⋮',
-			});
+			// 拖拽手柄（CSS 画三条横线，单一图标观感）
+			const dragHandle = row.createSpan({ cls: 'sidebar-home-settings-drag-handle' });
+			dragHandle.setAttribute('aria-label', '拖动排序');
 
 			// 路径输入框
 			const pathInput = row.createEl('input', {
