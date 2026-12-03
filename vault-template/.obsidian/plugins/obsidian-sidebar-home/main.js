@@ -14866,8 +14866,9 @@ function buildDecorations(view) {
     Math.max(0, range.from),
     Math.min(view.state.doc.length, range.to),
     import_view.Decoration.mark({
+      class: "sh-tts-highlight",
       attributes: {
-        style: `background-color: ${highlightColor.value}; border-radius: 2px;`
+        style: `--tts-hl: ${highlightColor.value};`
       }
     })
   );

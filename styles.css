@@ -12,6 +12,21 @@
 	color: transparent;
 }
 
+/* ========== TTS 朗读高亮 ========== */
+/* 浅色模式：实色背景，文字沿用主题深色 */
+.sh-tts-highlight {
+	background-color: var(--tts-hl, #FFFACD);
+	border-radius: 2px;
+}
+
+/* 深色模式：用半透明色调，避免刺眼，并保证浅色文字可读 */
+.theme-dark .sh-tts-highlight {
+	background-color: rgba(255, 250, 205, 0.22);
+	background-color: color-mix(in srgb, var(--tts-hl, #FFFACD) 26%, transparent);
+	box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--tts-hl, #FFFACD) 55%, transparent);
+	color: inherit;
+}
+
 /* ========== 侧边栏主页容器 ========== */
 .sidebar-home-container {
 	padding: 12px 8px;
