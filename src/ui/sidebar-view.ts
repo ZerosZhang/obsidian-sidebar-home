@@ -55,6 +55,7 @@ export class SidebarHomeView extends ItemView {
 		this.renderCreateNoteSection(container);
 		this.renderQuickLinksSection(container);
 		this.renderStatusCardsSection(container);
+		this.renderCacheListSection(container);
 		this.renderAudioControls(container);
 	}
 
@@ -197,7 +198,46 @@ export class SidebarHomeView extends ItemView {
 		}, cachePagePath);
 	}
 
-	// ========== 模块四：语音播放控制 ==========
+	// ========== 模块四：临时缓存列表 ==========
+	renderCacheListSection(container: HTMLElement) {
+		const section = container.createDiv({ cls: 'sidebar-home-section sidebar-home-section--cache' });
+		const { cacheFolder } = this.plugin.settings;
+
+		const header = section.createDiv({ cls: 'sidebar-home-section-header' });
+		header.createDiv({ cls: 'sidebar-home-section-title', text: '临时缓存' });
+
+		const folder = this.app.vault.getAbstractFileByPath(cacheFolder);
+		if (!(folder instanceof TFolder)) {
+			section.createDiv({ cls: 'sidebar-home-empty', text: '暂无缓存文件夹' });
+			return;
+		}
+
+		const pageName = this.extractPageName(cacheFolder) + '.md';
+		const files = folder.children
+			.filter((child): child is TFile =>
+				child instanceof TFile && child.extension === 'md' && child.name !== pageName
+			)
+			.sort((a, b) => b.stat.mtime - a.stat.mtime);
+
+		if (files.length === 0) {
+			section.createDiv({ cls: 'sidebar-home-empty', text: '暂无缓存笔记' });
+			return;
+		}
+
+		header.createSpan({ cls: 'sidebar-home-section-count', text: String(files.length) });
+
+		const list = section.createDiv({ cls: 'sidebar-home-cache-list' });
+		for (const file of files) {
+			const item = list.createDiv({ cls: 'sidebar-home-cache-item' });
+			item.createSpan({ cls: 'sidebar-home-cache-name', text: file.basename });
+			item.title = file.basename;
+			item.addEventListener('click', () => {
+				this.openFileInReadingMode(file.path);
+			});
+		}
+	}
+
+	// ========== 模块五：语音播放控制 ==========
 	renderAudioControls(container: HTMLElement) {
 		const section = container.createDiv({ cls: 'sidebar-home-section tts-audio-section' });
 		const card = section.createDiv({ cls: 'tts-audio-card' });

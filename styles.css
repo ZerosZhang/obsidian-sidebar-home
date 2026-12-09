@@ -220,6 +220,56 @@
 	border-left: 3px solid hsl(270, 60%, 55%);
 }
 
+/* ========== 临时缓存列表 ========== */
+.sidebar-home-section-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin-bottom: 8px;
+}
+
+.sidebar-home-section-header .sidebar-home-section-title {
+	margin-bottom: 0;
+}
+
+.sidebar-home-section-count {
+	font-size: 11px;
+	color: var(--text-faint);
+}
+
+.sidebar-home-cache-list {
+	max-height: 220px;
+	overflow-y: auto;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	background-color: var(--background-secondary-alt);
+}
+
+.sidebar-home-cache-item {
+	display: flex;
+	align-items: center;
+	padding: 7px 10px;
+	font-size: 13px;
+	color: var(--text-normal);
+	cursor: pointer;
+	border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.sidebar-home-cache-item:last-child {
+	border-bottom: none;
+}
+
+.sidebar-home-cache-item:hover {
+	background-color: var(--background-modifier-hover);
+}
+
+.sidebar-home-cache-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	min-width: 0;
+}
+
 /* ========== 空状态提示 ========== */
 .sidebar-home-empty {
 	padding: 16px;

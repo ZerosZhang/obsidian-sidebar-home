@@ -17424,6 +17424,7 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
     this.renderCreateNoteSection(container);
     this.renderQuickLinksSection(container);
     this.renderStatusCardsSection(container);
+    this.renderCacheListSection(container);
     this.renderAudioControls(container);
   }
   // ========== 模块一：新建笔记 + 打开时光 ==========
@@ -17533,7 +17534,37 @@ var SidebarHomeView = class extends import_obsidian6.ItemView {
       return await this.countCacheFiles(cacheFolder);
     }, cachePagePath);
   }
-  // ========== 模块四：语音播放控制 ==========
+  // ========== 模块四：临时缓存列表 ==========
+  renderCacheListSection(container) {
+    const section = container.createDiv({ cls: "sidebar-home-section sidebar-home-section--cache" });
+    const { cacheFolder } = this.plugin.settings;
+    const header = section.createDiv({ cls: "sidebar-home-section-header" });
+    header.createDiv({ cls: "sidebar-home-section-title", text: "\u4E34\u65F6\u7F13\u5B58" });
+    const folder = this.app.vault.getAbstractFileByPath(cacheFolder);
+    if (!(folder instanceof import_obsidian6.TFolder)) {
+      section.createDiv({ cls: "sidebar-home-empty", text: "\u6682\u65E0\u7F13\u5B58\u6587\u4EF6\u5939" });
+      return;
+    }
+    const pageName = this.extractPageName(cacheFolder) + ".md";
+    const files = folder.children.filter(
+      (child) => child instanceof import_obsidian6.TFile && child.extension === "md" && child.name !== pageName
+    ).sort((a, b) => b.stat.mtime - a.stat.mtime);
+    if (files.length === 0) {
+      section.createDiv({ cls: "sidebar-home-empty", text: "\u6682\u65E0\u7F13\u5B58\u7B14\u8BB0" });
+      return;
+    }
+    header.createSpan({ cls: "sidebar-home-section-count", text: String(files.length) });
+    const list = section.createDiv({ cls: "sidebar-home-cache-list" });
+    for (const file of files) {
+      const item = list.createDiv({ cls: "sidebar-home-cache-item" });
+      item.createSpan({ cls: "sidebar-home-cache-name", text: file.basename });
+      item.title = file.basename;
+      item.addEventListener("click", () => {
+        this.openFileInReadingMode(file.path);
+      });
+    }
+  }
+  // ========== 模块五：语音播放控制 ==========
   renderAudioControls(container) {
     const section = container.createDiv({ cls: "sidebar-home-section tts-audio-section" });
     const card = section.createDiv({ cls: "tts-audio-card" });
